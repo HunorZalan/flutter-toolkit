@@ -5,6 +5,8 @@ import os
 import re
 import sys
 import tarfile
+import getpass
+import zipfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -14,7 +16,8 @@ from ftk.config import ProjectConfig
 
 
 FORMATS: dict[str, dict] = {
-    "zip":     {"ext": ".zip",     "label": "ZIP (.zip)  -  universal"},
+    "zip":     {"ext": ".zip",     "label": "ZIP (.zip)  -  universal, no encryption"},
+    "zip-aes": {"ext": ".zip",     "label": "ZIP AES-256 (.zip)  -  password protected"},
     "tar.gz":  {"ext": ".tar.gz",  "label": "TAR+GZip (.tar.gz)  -  fast"},
     "tar.bz2": {"ext": ".tar.bz2", "label": "TAR+BZip2 (.tar.bz2)  -  balanced"},
     "tar.xz":  {"ext": ".tar.xz",  "label": "TAR+XZ (.tar.xz)  -  best ratio"},
@@ -144,18 +147,24 @@ def _rotate_backups(out_dir: Path, keep: int, backup_glob: str) -> int:
 def _arcname(f: Path, root: Path) -> str:
     return str(Path(root.name) / f.relative_to(root))
 
-def _create_zip(out: Path, files: list[Path], root: Path, password: str) -> int:
-    try:
-        import pyzipper
-    except ImportError:
-        missing_dep("pyzipper", "backup")
-        return -1
+def _create_zip(out: Path, files: list[Path], root: Path, password: str | None) -> int:
+    """Plain ZIP if password is falsy, AES-256 encrypted ZIP otherwise."""
+    if password:
+        try:
+            import pyzipper
+        except ImportError:
+            missing_dep("pyzipper", "backup")
+            return -1
+        zf_cm = pyzipper.AESZipFile(out, "w",
+                                    compression=pyzipper.ZIP_DEFLATED,
+                                    encryption=pyzipper.WZ_AES)
+    else:
+        zf_cm = zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED)
+
     total_raw = 0
     n = len(files)
     prog = _Progress(n)
-    with pyzipper.AESZipFile(out, "w",
-                             compression=pyzipper.ZIP_DEFLATED,
-                             encryption=pyzipper.WZ_AES) as zf:
+    with zf_cm as zf:
         if password:
             zf.setpassword(password.encode())
         for i, f in enumerate(files, 1):
@@ -222,8 +231,8 @@ def _create_tar_zst(out: Path, files: list[Path], root: Path) -> int:
 
 
 def _encryption_label(fmt, password):
-    if fmt == "zip" and password:
-        return "Yes (AES-256)"
+    if fmt == "zip-aes":
+        return "Yes (AES-256)" if password else "Password required"
     if fmt == "7z" and password:
         return "Encrypted (7z)"
     return "No"
@@ -231,6 +240,8 @@ def _encryption_label(fmt, password):
 
 def _dispatch_archive(fmt, tmp_out, files, root, password):
     if fmt == "zip":
+        return _create_zip(tmp_out, files, root, None)
+    if fmt == "zip-aes":
         return _create_zip(tmp_out, files, root, password)
     if fmt == "7z":
         return _create_7z(tmp_out, files, root, password)
@@ -239,11 +250,11 @@ def _dispatch_archive(fmt, tmp_out, files, root, password):
     return _create_tar(tmp_out, files, root, TAR_MODES[fmt])
 
 
-def _print_summary(fmt, exclude_set, out, keep, bcfg, project_root):
+def _print_summary(fmt, exclude_set, out, keep, password, project_root):
     header("Flutter Project Backup")
     info(f"Project root : {project_root}")
     info(f"Format       : {FORMATS[fmt]['label']}")
-    info(f"Encrypted    : {_encryption_label(fmt, bcfg.password)}")
+    info(f"Encrypted    : {_encryption_label(fmt, password)}")
     info(f"Output       : {out}")
     if exclude_set:
         info(f"Excluding    : {', '.join(sorted(exclude_set))}")
@@ -295,19 +306,7 @@ def _list_project_folders(project_root, default_excludes):
             print(f"{p.name}{marker}")
 
 
-def run(cfg: ProjectConfig, argv: list[str]) -> int:
-    bcfg = cfg.integrations.backup
-    if bcfg is None:
-        err("integrations.backup is not configured in ftk.yaml")
-        return 1
-
-    prefix = _project_prefix(cfg)
-    backup_re = _backup_regex(prefix)
-    backup_glob = _backup_glob(prefix)
-
-    default_fmt = bcfg.default_format if bcfg.default_format in FORMATS else "zip"
-    default_excludes = set(bcfg.default_excludes)
-
+def _build_parser(default_fmt: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ftk backup", description="Create a timestamped project archive")
     parser.add_argument("--format", "-f", choices=list(FORMATS), default=default_fmt)
     parser.add_argument("--exclude", "-e", nargs="+", default=[])
@@ -317,44 +316,71 @@ def run(cfg: ProjectConfig, argv: list[str]) -> int:
     parser.add_argument("--yes", "-y", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--list-folders", action="store_true")
-    args = parser.parse_args(argv)
+    return parser
 
-    project_root = cfg.root
 
-    if args.list_folders:
-        _list_project_folders(project_root, default_excludes)
-        return 0
+def _resolve_password(fmt: str, bcfg, *, dry_run: bool) -> str | None:
+    """Archive password; None = abort."""
+    password = bcfg.resolved_password()
+    if not (fmt == "zip-aes" and not password and not dry_run):
+        return password
+    if not sys.stdin.isatty():
+        err("zip-aes requires a password (integrations.backup.password_env or password in ftk.yaml)")
+        return None
+    password = getpass.getpass("  Archive password: ")
+    if password and password == getpass.getpass("  Repeat password : "):
+        return password
+    err("Password empty or doesn't match.")
+    return None
 
-    if bcfg.output_dir and not args.output:
-        args.output = bcfg.output_dir
 
-    fmt = args.format
-    out = _build_output_path(project_root, fmt, args.output, prefix)
-    exclude_set: set[str] = set(args.exclude)
+def _exclude_set(args, default_excludes: set[str]) -> set[str]:
+    excludes = set(args.exclude)
     if not args.no_default_excludes:
-        exclude_set |= default_excludes
+        excludes |= default_excludes
+    return excludes
 
-    _print_summary(fmt, exclude_set, out, args.keep, bcfg, project_root)
 
-    if args.dry_run:
-        _run_dry_run(project_root, exclude_set, out, backup_re)
-        return 0
-
+def _archive_project(args, cfg, out, exclude_set, password, backup_re, backup_glob) -> int:
     info("Scanning files...")
-    files = _collect_files(project_root, exclude_set, out, backup_re)
+    files = _collect_files(cfg.root, exclude_set, out, backup_re)
     if not files:
         err("No files found to archive.")
         return 1
     raw_total = sum(f.stat().st_size for f in files)
     info(f"Files found  : {len(files):,}  ({fmt_size(raw_total)})")
-
-    if not confirm(
-        f"Create {FORMATS[fmt]['label']} backup of {fmt_size(raw_total)}?",
-        auto_yes=args.yes,
-    ):
+    if not confirm(f"Create {FORMATS[args.format]['label']} backup of {fmt_size(raw_total)}?",
+                   auto_yes=args.yes):
         warn("Backup cancelled.")
         return 1
-
     info("Creating archive...")
     out.parent.mkdir(parents=True, exist_ok=True)
-    return _create_and_report(fmt, out, files, Path(project_root), bcfg.password, args.keep, backup_glob)
+    return _create_and_report(args.format, out, files, Path(cfg.root), password, args.keep, backup_glob)
+
+
+def run(cfg: ProjectConfig, argv: list[str]) -> int:
+    bcfg = cfg.integrations.backup
+    if bcfg is None:
+        err("integrations.backup is not configured in ftk.yaml")
+        return 1
+    prefix = _project_prefix(cfg)
+    default_fmt = bcfg.default_format if bcfg.default_format in FORMATS else "zip"
+    default_excludes = set(bcfg.default_excludes)
+    args = _build_parser(default_fmt).parse_args(argv)
+
+    if args.list_folders:
+        _list_project_folders(cfg.root, default_excludes)
+        return 0
+    password = _resolve_password(args.format, bcfg, dry_run=args.dry_run)
+    if password is None:
+        return 1
+
+    out = _build_output_path(cfg.root, args.format, args.output or bcfg.output_dir or None, prefix)
+    exclude_set = _exclude_set(args, default_excludes)
+    _print_summary(args.format, exclude_set, out, args.keep, password, cfg.root)
+    backup_re = _backup_regex(prefix)
+    if args.dry_run:
+        _run_dry_run(cfg.root, exclude_set, out, backup_re)
+        return 0
+    return _archive_project(args, cfg, out, exclude_set, password, backup_re, _backup_glob(prefix))
+

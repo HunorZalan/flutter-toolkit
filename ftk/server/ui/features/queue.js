@@ -1,8 +1,7 @@
-// Queue: chain several commands and run them one after another (see ftk/pipeline.py).
-// The list is built from the normal command panels with the "+" button next to Run and is
-// kept per project in localStorage. Running it is a single, ordinary run of the "queue"
-// command, so it survives a closed tab; this file only follows its progress markers.
-import { captureSnapshot, projectKey, save as saveSelection } from "./selection.js";
+// Queue: chain several commands and run them one after another (see ftk/pipeline.py)
+// The list is built from the normal command panels with the "+" button next to Run and is kept per project in localStorage
+// Running it is a single, ordinary run of the "queue" command, so it survives a closed tab; this file only follows its progress markers
+import { captureSnapshot, projectKey, save as saveSelection, load as loadSelection } from "./selection.js";
 
 const SEP = "+";
 const STORE = "toolkit-queue:";
@@ -39,7 +38,12 @@ const quote = (t) => {
     const escaped = t.replaceAll(/(["\\$`])/g, String.raw`\$1`);
     return `"${escaped}"`;
 };
-const uid = () => crypto.randomUUID();
+
+const uid = () => {
+    if (crypto.randomUUID) { return crypto.randomUUID(); }
+    const bytes = crypto.getRandomValues(new Uint8Array(12));
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+};
 
 /** Human readable labels of whatever is selected in the option panel. */
 function describe(root) {
@@ -69,6 +73,8 @@ export function init(api) {
     let keepGoing = false;
     let run = null; // { active, ids, status: Map, info: Map, note }
     let panel = null;
+    let editing = null; // { id, cmd, prev } while a step's options are open in its command panel
+    let stash = null;   // run status kept for "undo clear"
 
     const meta = (name) => api.getConfig()?.commands?.[name];
     const queueable = (name) => {
@@ -120,25 +126,44 @@ export function init(api) {
     function updateAdd() {
         if (!addBtn) { return; }
         const name = api.getActiveCmd();
+        const step = editing && steps.find((s) => s.id === editing.id);
+        const updating = !!step && name === editing.cmd;
         addBtn.disabled = !queueable(name);
-        addBtn.title = queueable(name)
-            ? `Add "${meta(name).title}" with the current options to the queue`
-            : "Open a command and set its options to add it to the queue";
+        addBtn.classList.toggle("editing", updating);
+        if (updating) { addBtn.title = `Save these options to step ${steps.indexOf(step) + 1}`; }
+        else if (queueable(name)) { addBtn.title = `Add "${meta(name).title}" with the current options to the queue`; }
+        else { addBtn.title = "Open a command and set its options to add it to the queue"; }
     }
     function badge() {
         const n = runnable().length;
         if (countEl) { countEl.textContent = String(n); countEl.hidden = n === 0; }
     }
+    function endEdit() {
+        if (editing?.prev) { saveSelection(api, editing.cmd, editing.prev, { replace: true }); }
+        editing = null;
+    }
     function addStep() {
         const name = api.getActiveCmd();
         if (!queueable(name)) { return; }
-        steps.push({
-            id: uid(), cmd: name, title: meta(name).title, args: api.buildArgs(),
-            labels: describe(api.configEl), snap: captureSnapshot(api.configEl), enabled: true,
-        });
+        const fresh = { args: api.buildArgs(), labels: describe(api.configEl), snap: captureSnapshot(api.configEl) };
+        const target = editing && name === editing.cmd ? steps.find((s) => s.id === editing.id) : null;
+        if (target) {                       // update in place, then go back to the queue
+            Object.assign(target, fresh);
+            endEdit();
+            save(); badge();
+            api.selectCmd("queue");
+            return;
+        }
+        steps.push({ id: uid(), cmd: name, title: meta(name).title, enabled: true, ...fresh });
         save(); badge(); draw();
         addBtn.classList.add("pulse");
         setTimeout(() => addBtn.classList.remove("pulse"), 700);
+    }
+    function edit(s) {
+        endEdit();
+        editing = { id: s.id, cmd: s.cmd, prev: loadSelection(api, s.cmd) };
+        if (s.snap) { saveSelection(api, s.cmd, s.snap, { replace: true }); }
+        api.selectCmd(s.cmd);
     }
 
     // ---- editing ----
@@ -146,11 +171,6 @@ export function init(api) {
     const move = (i, d) => mutate(() => { const j = i + d; if (j >= 0 && j < steps.length) { [steps[i], steps[j]] = [steps[j], steps[i]]; } });
     const dup = (i) => mutate(() => { steps.splice(i + 1, 0, { ...steps[i], id: uid(), args: [...steps[i].args], labels: [...steps[i].labels] }); });
     const remove = (i) => mutate(() => { steps.splice(i, 1); });
-    function edit(s) {
-        // The command panel restores its saved selection when it opens, so hand it this step's.
-        if (s.snap) { saveSelection(api, s.cmd, s.snap, { replace: true }); }
-        api.selectCmd(s.cmd);
-    }
 
     // ---- running ----
     function confirmRun(dry) {
@@ -165,6 +185,7 @@ export function init(api) {
         });
     }
     function startRun(list, dry) {
+        stash = null;
         if (busyNow()) { return; }
         run = { active: true, ids: list.map((s) => s.id), status: new Map(list.map((s) => [s.id, "pending"])), info: new Map(), note: "" };
         draw();
@@ -281,6 +302,7 @@ export function init(api) {
     }
     const iconBtn = (glyph, title, disabled, fn) => h("button", { type: "button", class: "qs-btn", title, "aria-label": title, disabled, onclick: fn, text: glyph });
     function renderStep(s, i, frozen) {
+        const later = !!run?.active && !run.ids.includes(s.id);
         const st = run?.status.get(s.id);
         const info = run?.info.get(s.id);
         const ok = queueable(s.cmd);
@@ -292,6 +314,7 @@ export function init(api) {
                 h("div", { class: "qs-head" },
                     h("span", { class: "qs-num", text: String(i + 1) }),
                     h("span", { class: "qs-title", text: s.title }),
+                    later ? h("span", { class: "qs-state", text: "added - next run" }) : null,
                     st ? h("span", { class: "qs-state", text: STATE_TEXT[st] + (info ? ` · ${info}` : "") }) : null,
                     ok ? null : h("span", { class: "qs-state", text: "unavailable" })),
                 h("div", { class: "queue-chips" },
@@ -318,7 +341,16 @@ export function init(api) {
     if (addBtn) { addBtn.hidden = false; addBtn.addEventListener("click", addStep); }
     const refresh = () => { updateAdd(); badge(); };
     bus.on("config:loaded", () => { load(); refresh(); draw(); });
-    bus.on("cmd:selected", refresh);
-    bus.on("config:rendered", updateAdd);
+    bus.on("cmd:selected", (name) => { if (editing && name !== editing.cmd) { endEdit(); } refresh(); });
+    bus.on("config:rendered", ({ name }) => {
+        updateAdd();
+        if (editing && name === editing.cmd) {
+            api.configEl.prepend(h("div", { class: "cmd-warning-banner",
+                text: "Editing a queue step: press the queue button to save it, or open another command to cancel." }));
+        }
+    });
+    bus.on("buttons:sync", () => { if (panel?.isConnected) { draw(); } });
+    bus.on("output:cleared", () => { if (run && !run.active) { stash = run; run = null; draw(); } });
+    bus.on("output:restored", () => { if (stash && !run) { run = stash; stash = null; draw(); } });
     if (api.getConfig()) { load(); refresh(); }
 }

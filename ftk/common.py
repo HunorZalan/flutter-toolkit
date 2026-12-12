@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import shutil
+import re
 from pathlib import Path
 
 
@@ -76,8 +77,8 @@ def skip(label: str, reason: str = "skipped by user") -> None:
 
 def confirm(prompt: str, *, auto_yes: bool = False, dry_run: bool = False) -> bool:
     if dry_run:
-        info(f"[dry-run] would ask: {prompt}")
-        return False
+        info(f"[dry-run] would ask: {prompt}  (assuming yes)")
+        return True
     if auto_yes:
         info(f"[--yes] {prompt} \u2192 confirmed automatically")
         return True
@@ -88,15 +89,24 @@ def confirm(prompt: str, *, auto_yes: bool = False, dry_run: bool = False) -> bo
         print()
         return False
 
+def dart_cmd(flutter_exe: str, *args: str) -> list[str]:
+    """Bundled Dart SDK next to Flutter, falling back to `flutter dart`."""
+    sdk = Path(flutter_exe).resolve().parent.parent
+    dart = sdk / "bin" / "cache" / "dart-sdk" / "bin" / ("dart.exe" if sys.platform == "win32" else "dart")
+    if dart.is_file():
+        return [str(dart), *args]
+    warn("Bundled Dart SDK not found, falling back to 'flutter dart'")
+    return [flutter_exe, "dart", *args]
 
-def run_cmd(
-    cmd: list[str],
-    *,
-    cwd: str | None = None,
-    label: str | None = None,
-    dry_run: bool = False,
-    env: dict[str, str] | None = None,
-) -> bool:
+
+def has_package(project_root: str, *names: str) -> bool:
+    try:
+        text = (Path(project_root) / "pubspec.yaml").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return any(re.search(rf"^\s+{re.escape(n)}\s*:", text, re.M) for n in names)
+
+def run_cmd(cmd, *, cwd=None, label=None, dry_run=False, env=None, no_stdin=False) -> bool:
     display = label or " ".join(cmd)
     if dry_run:
         info(f"[dry-run] would run: $ {display}")
@@ -106,7 +116,8 @@ def run_cmd(
         merged_env = None
         if env:
             merged_env = {**os.environ, **env}
-        result = subprocess.run(cmd, cwd=cwd, env=merged_env)
+        result = subprocess.run(cmd, cwd=cwd, env=merged_env,
+                                stdin=subprocess.DEVNULL if no_stdin else None)
         if result.returncode == 0:
             ok(f"{display}  \u2192  OK")
             return True

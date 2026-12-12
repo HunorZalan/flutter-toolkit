@@ -156,15 +156,14 @@ def _bounce_windows_supervisor(logger: logging.Logger) -> bool:
     if r.returncode != 0:
         return False
     cmd = (
-        f'timeout /t 1 /nobreak >nul & '
-        f'schtasks /End /TN "{_WIN_TASK_NAME}" >nul 2>&1 & '
-        f'timeout /t 1 /nobreak >nul & '
+        f'ping -n 3 127.0.0.1 >nul & '
         f'schtasks /Run /TN "{_WIN_TASK_NAME}" >nul 2>&1'
     )
     subprocess.Popen(
-        f'cmd /c "{cmd}"',
-        creationflags=(subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP),
-        close_fds=True, shell=True,
+        ["cmd", "/c", cmd],
+        creationflags=(subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        close_fds=True,
     )
     logger.info("Bouncing scheduled task %s for restart", _WIN_TASK_NAME)
     os._exit(0)
@@ -198,11 +197,25 @@ def _bounce_linux_supervisor(logger: logging.Logger) -> bool:
     os._exit(0)
 
 
+def _respawn_windows(logger: logging.Logger) -> None:
+    """Start a delayed copy of this server, then exit. Does not touch the scheduled task."""
+    py_cmd = subprocess.list2cmdline([sys.executable, "-m", "ftk", *sys.argv[1:]])
+    subprocess.Popen(
+        f"ping -n 3 127.0.0.1 >nul & {py_cmd}",
+        shell=True,
+        creationflags=(subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    logger.info("Respawning server: %s", py_cmd)
+    os._exit(0)
+
+
 def _try_bounce_supervisor(logger: logging.Logger) -> bool:
     """Attempt to bounce the OS-level supervisor. Returns True if bounced."""
     try:
         if IS_WINDOWS:
-            return _bounce_windows_supervisor(logger)
+            return False          # handled by _respawn_windows (the task job blocks /Run)
         if sys.platform == "darwin":
             return _bounce_macos_supervisor(logger)
         return _bounce_linux_supervisor(logger)
@@ -213,6 +226,9 @@ def _try_bounce_supervisor(logger: logging.Logger) -> bool:
 
 def _restart_server(logger: logging.Logger) -> None:
     """Restart the running server in place."""
+    if IS_WINDOWS:
+        _respawn_windows(logger)
+        return
     if not _try_bounce_supervisor(logger):
         new_args = [sys.executable, "-m", "ftk"] + sys.argv[1:]
         logger.info("Re-executing in place: %s", " ".join(new_args))
@@ -241,7 +257,7 @@ def _build_allowlist(command_cfg: dict) -> set[str]:
     return allowed
 
 
-_BACKUP_FORMATS = {"zip", "7z", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tar"}
+_BACKUP_FORMATS = {"zip", "zip-aes", "7z", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tar"}
 _BACKUP_BOOL = {"--yes", "-y", "--dry-run", "--no-default-excludes"}
 
 
@@ -676,7 +692,7 @@ class _AppHandlers:
             return Response(status_code=404)
         return Response(content=path.read_bytes(), media_type=mime, headers=_NO_CACHE)
 
-    def api_restart(self) -> dict:
+    async def api_restart(self) -> dict:
         if self._state.active_client is not None:
             return {"ok": False, "reason": "A command is currently running."}
 

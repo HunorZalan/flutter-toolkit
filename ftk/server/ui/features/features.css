@@ -54,3 +54,4 @@
 .qs-btn{width:24px;height:24px;border:1px solid var(--border);border-radius:5px;background:0 0;color:var(--text2);font-size:12px;line-height:1;cursor:pointer;transition:background .1s,color .1s,border-color .1s}
 .qs-btn:hover:not(:disabled){background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
 .qs-btn:disabled{opacity:.3;cursor:not-allowed}
+.btn-queue-add.editing {outline: 2px solid var(--accent)}

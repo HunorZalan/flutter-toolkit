@@ -44,12 +44,26 @@ echo ""
 # Falls back to the legacy load/unload on older systems.
 # =========================================================================
 _launchctl_load() {
-    local plist="$1" label="$2" uid
+    local plist="$1" label="$2" uid out i
     uid=$(id -u)
-    if launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null; then
-        return 0
+    launchctl enable "gui/$uid/$label" 2>/dev/null || true       # clears an old "disabled" flag
+    for i in 1 2 3 4 5; do
+        if out=$(launchctl bootstrap "gui/$uid" "$plist" 2>&1); then return 0; fi
+        launchctl print "gui/$uid/$label" >/dev/null 2>&1 && return 0   # already loaded
+        sleep 1                  # bootstrap right after bootout often fails with I/O error 5
+    done
+    launchctl load "$plist" 2>/dev/null && return 0
+    echo -e "${RED}[ERROR]${RST} launchctl bootstrap failed: $out"
+    return 1
+}
+
+_launchd_report() {
+    local label="$1"
+    if ! launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then
+        echo -e "      ${RED}not loaded${RST}"; return 1
     fi
-    launchctl load "$plist" 2>/dev/null || true
+    launchctl print "gui/$(id -u)/$label" \
+        | grep -E "^[[:space:]]*(state|pid|last exit code|runs) =" | sed 's/^[[:space:]]*/      /'
 }
 
 _launchctl_unload() {
@@ -226,9 +240,17 @@ if [ "$OS_KIND" = "macos" ] && command -v xattr >/dev/null 2>&1; then
     xattr -dr com.apple.quarantine "$FTK_BIN" 2>/dev/null || true
 fi
 
-LOG_DIR="$PROJECT_DIR/.ftk"
+# --- logs and working directory must NOT be in a TCC-protected folder ---------
+if [ "$OS_KIND" = "macos" ]; then
+    LOG_DIR="$HOME/Library/Logs/flutter-toolkit"
+else
+    LOG_DIR="$PROJECT_DIR/.ftk"
+fi
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/server.log"
+
+LAUNCH_CWD="$PROJECT_DIR"
+[ -n "$PROJECT_ID" ] && LAUNCH_CWD="$HOME"     # --project resolves the root from the registry
 
 # ---- Detect system language ---------------------------------------------
 if [ -n "${LANG:-}" ]; then
@@ -302,7 +324,7 @@ macos)
 $PA_TAGS
     </array>
     <key>WorkingDirectory</key>
-    <string>$PROJECT_DIR</string>
+    <string>$LAUNCH_CWD</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
@@ -328,7 +350,7 @@ $PA_TAGS
 </plist>
 EOF
 
-    _launchctl_load "$PLIST_PATH" "$PLIST_LABEL"
+    _launchctl_load "$PLIST_PATH" "$PLIST_LABEL" || true
     echo "      LaunchAgent : $PLIST_PATH"
     ;;
 
@@ -349,7 +371,7 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=$PROJECT_DIR
+WorkingDirectory=$LAUNCH_CWD
 Environment="PATH=$PATH"
 Environment="LANG=$LAUNCH_LANG"
 Environment="PYTHONUNBUFFERED=1"
@@ -391,8 +413,11 @@ if [ "$UP" = "0" ]; then
     [ "$OS_KIND" = "macos" ] && open http://127.0.0.1:8742 2>/dev/null || true
     [ "$OS_KIND" = "linux" ] && xdg-open http://127.0.0.1:8742 2>/dev/null || true
 else
-    echo -e "${YEL}=== Done - service installed, give it a few seconds ===${RST}"
-    echo "URL  : http://127.0.0.1:8742"
-    echo "Logs : $LOG_FILE"
+    echo -e "${RED}=== Service installed, but the server did not answer on :8742 ===${RST}"
+    if [ "$OS_KIND" = "macos" ]; then _launchd_report "$PLIST_LABEL" || true; fi
+    echo "Log : $LOG_FILE"
+    tail -n 15 "$LOG_FILE" 2>/dev/null | sed 's/^/      /' || true
+    echo "Hint: exit code 78 / 'Operation not permitted' = macOS privacy (TCC) blocks the project folder."
+    exit 1
 fi
 echo ""

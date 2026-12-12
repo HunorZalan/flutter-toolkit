@@ -25,32 +25,36 @@ self.addEventListener('activate', (event) => {
     event.waitUntil(
         (async () => {
             const cacheNames = await caches.keys();
-            await Promise.all(cacheNames.map((cache) => { if (cache !== CACHE_NAME) { return caches.delete(cache); }}));
+            await Promise.all(cacheNames.map((cache) => { if (cache !== CACHE_NAME) { return caches.delete(cache); } }));
             await globalThis.clients.claim();
         })()
     );
 });
 self.addEventListener('fetch', (event) => {
-    if (event.request.method !== 'GET') { return; }
-    // Never serve the API from the cache: after a sleep/wake cycle a stale /api/status or
-    // /api/keepawake is worse than a visible error.
-    if (new URL(event.request.url).pathname.startsWith('/api/')) { return; }
-    event.respondWith(
-        (async () => {
-            try {
-                const networkResponse = await fetch(event.request);
-                if (networkResponse?.status === 200 &&
-                    (networkResponse.type === 'basic' || networkResponse.type === 'cors')) {
-                    const cache = await caches.open(CACHE_NAME);
-                    cache.put(event.request, networkResponse.clone());
-                }
-                return networkResponse;
-            } catch (error) {
-                const cachedResponse = await caches.match(event.request);
-                if (cachedResponse) { return cachedResponse; }
-                if (event.request.mode === 'navigate') { return caches.match('./index.html'); }
-                throw error;
+    const req = event.request;
+    if (req.method !== 'GET') { return; }
+    if (req.headers.has('range')) { return; }
+    if (req.cache === 'only-if-cached' && req.mode !== 'same-origin') { return; } // DevTools open
+    const url = new URL(req.url);
+    // chrome-extension://, other origins, ws:// ... are not ours
+    if (!url.protocol.startsWith('http') || url.origin !== self.location.origin) { return; }
+    if (url.pathname.startsWith('/api/')) { return; }
+    event.respondWith((async () => {
+        try {
+            const res = await fetch(req);
+            if (res.status === 200 && res.type === 'basic') {
+                const copy = res.clone();
+                caches.open(CACHE_NAME).then(c => c.put(req, copy)).catch(() => { });
             }
-        })()
-    );
+            return res;
+        } catch {
+            const cached = await caches.match(req);
+            if (cached) { return cached; }
+            if (req.mode === 'navigate') {
+                const index = await caches.match('./index.html');
+                if (index) { return index; }
+            }
+            return Response.error();
+        }
+    })());
 });

@@ -15,7 +15,6 @@ from ftk.config import ProjectConfig, DeployTargetConfig
 
 
 _SYSTEM_SKIP = {".DS_Store", "Thumbs.db", "desktop.ini"}
-_UPLOAD_LAST = {"index.html", "manifest.json", "flutter_service_worker.js"}
 CONNECT_TIMEOUT = 60
 
 
@@ -254,7 +253,7 @@ def _build_dir_for(project_root: str, flavor_name: str | None) -> str | None:
         candidates.append(os.path.join(project_root, "build", f"web_{flavor_name}"))
     candidates.append(os.path.join(project_root, "build", "web"))
     for c in candidates:
-        if os.path.isdir(c) and os.path.isfile(os.path.join(c, "index.html")):
+        if os.path.isdir(c) and os.path.isfile(_index_path(c)):
             return c
     return None
 
@@ -274,10 +273,23 @@ def _is_skipped(rel_path: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel_path, p) for p in patterns)
 
 
+_INDEX = "index.html"
+_UPLOAD_ORDER = ("main.dart.js", "main.dart.mjs", "main.dart.wasm", "flutter.js",
+                 "flutter_bootstrap.js", "version.json", "manifest.json",
+                 "flutter_service_worker.js", _INDEX)
+
+
+def _index_path(build_dir: str) -> str:
+    return os.path.join(build_dir, _INDEX)
+
+
 def _sort_for_safe_upload(files: list[str]) -> list[str]:
-    last = [f for f in files if os.path.basename(f) in _UPLOAD_LAST]
-    rest = [f for f in files if os.path.basename(f) not in _UPLOAD_LAST]
-    return rest + last
+    rank = {name: i for i, name in enumerate(_UPLOAD_ORDER, 1)}
+    return sorted(files, key=lambda f: (0 if "/" in f else rank.get(f, 0), f))
+
+def _sort_for_safe_upload(files: list[str]) -> list[str]:
+    rank = {name: i for i, name in enumerate(_UPLOAD_ORDER, 1)}
+    return sorted(files, key=lambda f: (0 if "/" in f else rank.get(f, 0), f))
 
 
 def _download_remote_files(deployer, remote_files, tmp_dir):
@@ -468,6 +480,12 @@ def _deploy_flavor(
 
     local_files = _collect_local_files(build_dir)
     info(f"Build dir   : {os.path.relpath(build_dir, project_root)}")
+    built = datetime.fromtimestamp(os.path.getmtime(_index_path(build_dir)))
+    info(f"Built       : {built:%Y-%m-%d %H:%M}")
+    plain = _index_path(os.path.join(project_root, "build", "web"))
+    if (os.path.basename(build_dir) != "web" and os.path.isfile(plain)
+            and os.path.getmtime(plain) > os.path.getmtime(_index_path(build_dir))):
+        warn("build/web is NEWER than the folder being deployed - rebuild this flavor first.")
     info(f"Local files : {len(local_files)}")
     info(f"Protocol    : {working_target.protocol}")
     info(f"Server      : {working_target.user}@{working_target.host}:{working_target.port or 'default'}")

@@ -151,7 +151,9 @@
         "--no-backup": "Skip remote backup before uploading. Faster but no rollback option!",
         "--list-targets": "List all configured deploy targets and their status, then exit.",
         "deploy": "Show Deploy usage.",
-        "--format zip": "Universal ZIP archive. Works everywhere, decent compression.",
+        "--format zip": "Universal ZIP archive, not encrypted. Opens everywhere.",
+        "--format zip-aes": "ZIP with AES-256 encryption (password from ftk.yaml). Windows Explorer and macOS Archive Utility cannot open AES zips - use 7-Zip, WinZip or Keka.",
+        "--format 7z": "7-Zip archive. With a password in ftk.yaml the headers are encrypted too; without one it is not encrypted.",
         "--format tar.gz": "TAR + GZip. Fast compression, good ratio. Standard on Unix.",
         "--format tar.bz2": "TAR + BZip2. Slower than gzip, slightly better ratio.",
         "--format tar.xz": "TAR + XZ. Best compression ratio, but significantly slower.",
@@ -185,7 +187,6 @@
         "--pod-env": "Runs `pod env` - shows CocoaPods environment info.",
         "--open-xcode": "Opens ios/Runner.xcworkspace in Xcode after operations.",
         "--mac-setup": "Configures Flutter PATH, Xcode, Rosetta, CocoaPods and opens workspaces.",
-        "--format 7z": "7-Zip archive with encrypted headers. Best security + good compression.",
         "--format tar.zst": "TAR + Zstandard. Modern format: near-xz ratio at gz speed.",
         "--firebase": "Checks Firebase CLI login status and lists available projects.",
         "--build": "Runs `dart run build_runner build` once. Generates all annotated code (freezed, json_serializable, injectable, drift, etc.).",
@@ -483,6 +484,7 @@
     });
     // Logo -> Welcom
     logoBtn.addEventListener("click", () => {
+        bus.emit("output:cleared");
         if (running) { return; }
         if (outputCollapsed) {
             outputCollapsed = false;
@@ -816,6 +818,9 @@
                 const opt = document.createElement("option");
                 opt.value = o.flag;
                 opt.textContent = o.label;
+                if (o.disabled) { opt.disabled = true; }
+                const tip = o.tip || FLAG_TIPS[o.flag];
+                if (tip) { opt.title = tip; }
                 sel.appendChild(opt);
             });
             groupEl.appendChild(sel);
@@ -1398,6 +1403,7 @@
     });
     // Run
     function executeRun(command, args) {
+        bus.emit("output:cleared");
         if (autoClearEnabled && outEl.hasChildNodes()) {
             outEl.innerHTML = "";
             clearStatusBar();
@@ -1460,6 +1466,7 @@
                 runBtn.title = "Run command (Ctrl+Enter)";
                 if (activeCmd) { localStorage.removeItem(`toolkit-lastrun-${activeCmd}`); }
                 syncButtons();
+                bus.emit("output:cleared");
             },
         });
     });
@@ -1655,6 +1662,7 @@
         collapseConfigBtn.disabled = !activeCmd;
         collapseOutBtn.disabled = !activeCmd;
         filterToggleBtn.disabled = !hasOut;
+        bus.emit("buttons:sync");
     }
     scrollTopBtn.addEventListener("click", () => { outEl.scrollTop = 0; autoScroll = false; syncScrollBtn(); });
     scrollBotBtn.addEventListener("click", () => { outEl.scrollTop = outEl.scrollHeight; autoScroll = true; syncScrollBtn(); });
@@ -1710,6 +1718,7 @@
         syncButtons();
         undoBtn.classList.add("restored");
         setTimeout(() => undoBtn.classList.remove("restored"), 600);
+        bus.emit("output:restored");
     }
     function handleCtrlZ() { performUndo(); }
     undoBtn.addEventListener("click", performUndo);
@@ -1739,23 +1748,27 @@
         }
     });
     // Reset service
+    function parseRestartResponse(r) {
+        return r.json().catch(() => ({ ok: false, reason: `HTTP ${r.status}` }));
+    }
+    function reportRestart(d) {
+        if (d.ok) { appendLine("Restarting server...", "line-info"); }
+        else { appendLine(`⚠ Cannot restart: ${d.reason}`, "line-warn"); }
+    }
+    function requestRestart() {
+        fetch("/api/restart", { method: "POST" })
+            .then(parseRestartResponse)
+            .then(reportRestart)
+            .catch(() => appendLine("⚠ Restart request failed", "line-warn"));
+    }
     const restartBtn = $("restart-btn");
-    restartBtn.addEventListener("click", () => {
-        askConfirm({
-            title: "Restart server",
-            message: "Restart the toolkit server? The page will reconnect automatically.",
-            okLabel: "Restart (Enter)",
-            cancelLabel: "Cancel (ESC)",
-            onOk: () => {
-                fetch("/api/restart", { method: "POST" })
-                    .then(r => r.json())
-                    .then(d => {
-                        if (!d.ok) { appendLine(`⚠ Cannot restart: ${d.reason}`, "line-warn"); }
-                    })
-                    .catch(() => { });
-            }
-        });
-    });
+    restartBtn.addEventListener("click", () => askConfirm({
+        title: "Restart server",
+        message: "Restart the toolkit server? The page will reconnect automatically.",
+        okLabel: "Restart (Enter)",
+        cancelLabel: "Cancel (ESC)",
+        onOk: requestRestart,
+    }));
     // Project switcher
     const projectSwitcher = $("project-switcher");
     function refreshProjectSwitcher() {

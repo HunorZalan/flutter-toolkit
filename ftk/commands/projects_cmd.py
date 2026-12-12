@@ -131,6 +131,17 @@ def _warn_service_not_installed(script_name: str) -> None:
     warn("Service not installed yet.")
     info(f"Run {script_name} from your project directory to install the service.")
 
+def _wait_task_ready(task: str, timeout: float = 10.0) -> None:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             f"(Get-ScheduledTask -TaskName '{task}').State"],
+            capture_output=True, text=True,
+        )
+        if r.stdout.strip() != "Running":
+            return
+        time.sleep(0.5)
 
 def _restart_win_service(entry) -> None:
     """Handles the restart of the Windows Scheduled Task or its installation."""
@@ -141,7 +152,7 @@ def _restart_win_service(entry) -> None:
     )
     if r.returncode == 0:
         subprocess.run(["schtasks", "/End", "/TN", task_name], capture_output=True)
-        time.sleep(1)
+        _wait_task_ready(task_name)
         subprocess.run(["schtasks", "/Run", "/TN", task_name], capture_output=True)
         info("Service restarted with new project. - 1")
         return

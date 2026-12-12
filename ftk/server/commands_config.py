@@ -15,6 +15,7 @@ An option is disabled if *either* check fails.
 from __future__ import annotations
 import sys
 from typing import Any
+import re
 
 from ftk.config import ProjectConfig
 
@@ -139,6 +140,9 @@ def _clean(cfg: ProjectConfig) -> dict:
                  {"flag": "--pub-cache", "label": "Pub cache clean (global)"},
                  {"flag": "--flutter-upgrade", "label": "Flutter SDK upgrade"},
                  {"flag": "--flutter-upgrade-force", "label": "Force (discard local SDK changes)"},
+                 {"flag": "--spm-reset", "label": "Swift Package Manager caches", "disabled": not _IS_MAC or not cfg.platform_enabled("ios")},
+                 {"flag": "--gradle-config-cache", "label": "Gradle configuration cache only (fast)", "disabled": _platform_disabled(cfg, "android")},
+                 {"flag": "--gradle-stop", "label": "Stop Gradle daemons", "disabled": _platform_disabled(cfg, "android")},
              ]},
             {"label": "Pub diagnostics", "type": "checkboxes", "options": [
                  {"flag": "--pub-outdated", "label": "Pub outdated (report only)"},
@@ -232,6 +236,11 @@ def _build(cfg: ProjectConfig) -> dict:
             {"flag": "--dry-run", "label": _DRY_RUN},
             {"flag": "--verbose", "label": "Verbose flutter output"},
             {"flag": "--no-obfuscate", "label": "Skip obfuscation on release"},
+            {"flag": "--split-per-abi", "label": "APK per ABI", "disabled": _platform_disabled(cfg, "android")},
+            {"flag": "--analyze-size", "label": "Analyze build size"},
+            {"flag": "--no-tree-shake-icons", "label": "Web: keep full icon font", "disabled": _platform_disabled(cfg, "web")},
+            {"flag": "--open-archive", "label": "iOS: open archive in Xcode", "default": True, "disabled": _platform_disabled(cfg, "ios")},
+            {"flag": "--upload-symbols", "label": "Upload Dart symbols to Crashlytics", "disabled": not cfg.integrations.crashlytics.apps},
         ]},
     ])
     return {
@@ -256,7 +265,7 @@ def _build_presets(cfg: ProjectConfig) -> list[dict]:
          "disabled": not mobile_flags},
         {"label": "Android", "flags": ["--apk", "--aab", "--yes"],
          "disabled": _platform_disabled(cfg, "android")},
-        {"label": "iOS + IPA", "flags": ["--ios", "--ipa", "--yes"],
+        {"label": "IPA + Xcode", "flags": ["--ipa", "--open-archive", "--yes"],
          "disabled": _platform_disabled(cfg, "ios")},
         {"label": "All", "flags": ["--yes"], "default": True},
     ]
@@ -264,7 +273,7 @@ def _build_presets(cfg: ProjectConfig) -> list[dict]:
 
 # ---- Info ----
 
-def _info() -> dict:
+def _info(cfg: ProjectConfig) -> dict:
     return {
         "title": "Info & Diagnostics", "icon": "chart",
         "description": "Read-only project diagnostics.",
@@ -283,6 +292,8 @@ def _info() -> dict:
                 {"flag": "--config", "label": "Flutter config"},
                 {"flag": "--firebase",         "label": "Firebase status & projects"},
                 {"flag": "--mac-setup", "label": "macOS setup (PATH + Xcode + workspaces)", "disabled": not _IS_MAC},
+                {"flag": "--gradle", "label": "Gradle / Android build settings", "disabled": not cfg.platform_enabled("android")},
+                {"flag": "--deps-health", "label": "Dependency health (major/minor/discontinued)"}
             ]},
         ],
     }
@@ -290,7 +301,8 @@ def _info() -> dict:
 
 # ---- Analyze ----
 
-def _analyze() -> dict:
+def _analyze(cfg: ProjectConfig) -> dict:
+    codes = [c for c in cfg.analyze.fix_codes if re.fullmatch(r"[a-z0-9_]+", c)]
     return {
         "title": "Analyze & Format", "icon": "shield",
         "description": "Static analysis, auto-fix, formatting.",
@@ -309,40 +321,56 @@ def _analyze() -> dict:
             {"label": "Auto-fix", "type": "checkboxes", "options": [
                 {"flag": "--fix-preview", "label": "Preview fixes (dry-run)"},
                 {"flag": "--fix", "label": "Apply fixes (modifies files!)"},
+                {"flag": "--fix-each", "label": "Apply fixes one diagnostic at a time (safer after an SDK upgrade)"}
             ]},
             {"label": "Options", "type": "checkboxes", "options": [
                 {"flag": "--dry-run", "label": _DRY_RUN},
             ]},
+            {"label": "Targeted fixes (dart fix --code)", "type": "checkboxes",
+            "hint": "Combine with 'Preview fixes' for a dry-run",
+            "options": [{"flag": f"--fix-code {c}", "label": c} for c in codes]},
         ],
     }
     
 # ---- Codegen ----
 
-def _codegen() -> dict:
+def _codegen(cfg: ProjectConfig) -> dict:
+    from ftk import pigeon
+    from ftk.common import has_package
+    has_pigeon = bool(pigeon.inputs(cfg))
+    has_runner = has_package(cfg.root, "build_runner")
+    options, presets = [], []
+    if has_pigeon:
+        options.append({"flag": "--pigeon", "label": "pigeon (platform bridge)"})
+        presets.append({"label": "Pigeon", "flags": ["--pigeon"], "default": not has_runner})
+    if has_runner:
+        options += [
+            {"flag": "--build", "label": "build_runner build (one-shot)"},
+            {"flag": "--watch", "label": "build_runner watch (Stop to exit)"},
+            {"flag": "--clean", "label": "build_runner clean (cache)"},
+        ]
+        presets += [{"label": "Build", "flags": ["--build"], "default": not has_pigeon},
+                    {"label": "Watch", "flags": ["--watch"]},
+                    {"label": "Clean + Build", "flags": ["--clean", "--build"]}]
+    for name, argv in cfg.codegen.custom.items():
+        options.append({"flag": f"--custom {name}", "label": f"{name}  ({' '.join(argv)})",
+                        "tip": "Custom generator from ftk.yaml (codegen.custom)."})
+    if cfg.codegen.custom:
+        presets.append({"label": "Custom only", "flags": [f"--custom {n}" for n in cfg.codegen.custom]})
+    nothing = not options
     return {
         "title": "Code Generation", "icon": "hammer",
-        "description": (
-            "Run build_runner to generate Dart code. "
-            "flutter_gen_runner runs automatically if present in pubspec."
-        ),
+        "description": "Pigeon and build_runner code generation.",
         "script": "codegen", "inject_flags": [],
         "groups": [
             {"label": "Action", "type": "checkboxes",
-             "hint": "No selection = build (default)",
-             "options": [
-                 {"flag": "--build", "label": "build (one-shot generation)"},
-                 {"flag": "--watch", "label": "watch (continuous, Stop to exit)"},
-                 {"flag": "--clean", "label": "clean cache, then build"},
-             ]},
+             "hint": "No selection = everything available", "options": options},
             {"label": "Options", "type": "checkboxes", "options": [
-                {"flag": "--dry-run", "label": "Dry run (preview only)"},
-            ]},
+                {"flag": "--dry-run", "label": "Dry run (preview only)"}]},
         ],
-        "presets": [
-            {"label": "Build",   "flags": ["--build"], "default": True},
-            {"label": "Watch",   "flags": ["--watch"]},
-            {"label": "Clean + Build", "flags": ["--clean", "--build"]},
-        ],
+        "presets": presets,
+        "disabled": nothing,
+        "disabled_reason": "No pigeon input and no build_runner in pubspec.yaml" if nothing else None,
     }
 
 
@@ -553,14 +581,26 @@ def _run_cmds(cfg: ProjectConfig) -> dict:
 # ---- Backup ----
 
 def _backup(cfg: ProjectConfig) -> dict:
-    return {
+    bcfg = cfg.integrations.backup
+    has_pw = bool(bcfg and bcfg.resolved_password())
+
+    result = {
         "title": "Backup", "icon": "archive",
         "description": "Archive the project. Default output: ../<project>_backups/",
         "script": "backup", "inject_flags": [],
         "groups": [
             {"label": "Format", "type": "select", "options": [
-                {"flag": _FMT_7Z,      "label": "7-Zip (.7z) - encrypted headers"},
-                {"flag": "--format zip",     "label": "ZIP (.zip) - universal"},
+                {"flag": _FMT_7Z,
+                 "label": ("7-Zip (.7z) - encrypted headers" if has_pw
+                           else "7-Zip (.7z) - NOT encrypted (no password set)")},
+                {"flag": "--format zip",
+                 "label": "ZIP (.zip) - universal, no encryption"},
+                {"flag": "--format zip-aes",
+                 "label": ("ZIP AES-256 (.zip) - password protected" if has_pw
+                                     else "ZIP AES-256 (.zip) - needs password in ftk.yaml"),
+                 "disabled": not has_pw,
+                 "tip": ("AES-256 encrypted ZIP." if has_pw
+                         else "Set integrations.backup.password or password_env in ftk.yaml")},
                 {"flag": "--format tar.gz",  "label": "TAR+GZip - fast"},
                 {"flag": "--format tar.bz2", "label": "TAR+BZip2 - balanced"},
                 {"flag": "--format tar.xz",  "label": "TAR+XZ - best ratio"},
@@ -568,28 +608,35 @@ def _backup(cfg: ProjectConfig) -> dict:
                 {"flag": "--format tar",     "label": "TAR - no compression"},
             ]},
             {"label": "Exclude folders & files", "type": "dynamic_folders",
-             "hint": "Default-excluded entries are pre-checked."},
-            {"label": "Rotation", "type": "select", "options": [
-                {"flag": "",          "label": "Keep all (default)"},
-                {"flag": "--keep 3",  "label": "Keep last 3"},
-                {"flag": "--keep 5",  "label": "Keep last 5"},
-                {"flag": "--keep 10", "label": "Keep last 10"},
-                {"flag": "--keep 20", "label": "Keep last 20"},
-            ]},
-            {"label": "Options", "type": "checkboxes", "options": [
-                {"flag": "--yes",                 "label": "Auto-confirm", "default": True},
-                {"flag": "--dry-run",             "label": _DRY_RUN},
-                {"flag": "--no-default-excludes", "label": "Include everything (no default excludes)"},
-            ]},
+                         "hint": "Default-excluded entries are pre-checked."},
+                        {"label": "Rotation", "type": "select", "options": [
+                            {"flag": "",          "label": "Keep all (default)"},
+                            {"flag": "--keep 3",  "label": "Keep last 3"},
+                            {"flag": "--keep 5",  "label": "Keep last 5"},
+                            {"flag": "--keep 10", "label": "Keep last 10"},
+                            {"flag": "--keep 20", "label": "Keep last 20"},
+                        ]},
+                        {"label": "Options", "type": "checkboxes", "options": [
+                            {"flag": "--yes",                 "label": "Auto-confirm", "default": True},
+                            {"flag": "--dry-run",             "label": _DRY_RUN},
+                            {"flag": "--no-default-excludes", "label": "Include everything (no default excludes)"},
+                        ]},
         ],
         "presets": [
             {"label": "Quick", "flags": [_FMT_7Z, "--yes"], "default": True},
             {"label": "Full archive", "flags": [_FMT_7Z, "--no-default-excludes", "--yes"]},
             {"label": "Best ratio", "flags": ["--format tar.xz", "--yes"]},
             {"label": "Keep last 5", "flags": [_FMT_7Z, "--keep 5", "--yes"]},
+            {"label": "ZIP (plain)", "flags": ["--format zip", "--yes"]},
+            {"label": "ZIP AES-256", "flags": ["--format zip-aes", "--yes"],
+             "disabled": not has_pw},
         ],
         "disabled": not cfg.command_enabled("backup"),
     }
+    if not has_pw:
+        result["warning"] = ("⚠ No backup password in ftk.yaml - ZIP AES-256 is unavailable "
+                             "and 7z will not be encrypted.")
+    return result
 
 
 # ---- Sonar ----
@@ -647,7 +694,15 @@ def _help() -> dict:
 
 # ---- Normalise + build ----
 
+def _strip_disabled_flags(block: dict) -> None:
+    off = {o.get("flag") for g in block.get("groups", []) for o in g.get("options", []) or []
+           if o.get("disabled")}
+    for preset in block.get("presets", []) or []:
+        if not preset.get("disabled"):
+            preset["flags"] = [f for f in preset["flags"] if f not in off]
+
 def _normalise_option_fields(block: dict) -> dict:
+    _strip_disabled_flags(block)
     for grp in block.get("groups", []):
         for opt in grp.get("options", []) or []:
             opt.setdefault("disabled", False)
@@ -669,9 +724,9 @@ def build(cfg: ProjectConfig) -> dict[str, Any]:
         "build":        _build(cfg),
         "deploy":       _deploy(cfg),
         "backup":       _backup(cfg),
-        "info":         _info(),
-        "analyze":      _analyze(),
-        "codegen":      _codegen(),
+        "info":         _info(cfg),
+        "analyze":      _analyze(cfg),
+        "codegen":      _codegen(cfg),
         "icons":        _icons(cfg),
         "unused":       _unused(),
         "translations": _translations(cfg),
