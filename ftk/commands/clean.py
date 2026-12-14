@@ -1,5 +1,6 @@
 """Flutter clean & reinstall."""
 from __future__ import annotations
+import json 
 import argparse
 import glob
 import os
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from ftk.common import (
     C, find_flutter, header, ok, warn, err, info, skip, confirm,
-    run_cmd, clear_flutter_lock, fmt_size, dir_size,
+    run_cmd, clear_flutter_lock, fmt_size, dir_size, run_capture
 )
 from ftk.config import ProjectConfig
 
@@ -70,15 +71,17 @@ def _kill_with_psutil(psutil) -> None:
 
 def _kill_with_pkill() -> None:
     any_killed = False
-    for name in ("dart", "flutter"):
-        result = subprocess.run(["pkill", "-f", name], capture_output=True)
+    # exact process name for the dart VM, command-line match only for the flutter tool itself.
+    # Never `pkill -f flutter`: it also matches the ftk server (project paths contain "flutter").
+    for flag, pattern in (("-x", "dart"), ("-f", "flutter_tools.snapshot")):
+        result = subprocess.run(["pkill", flag, pattern], capture_output=True)
         if result.returncode == 0:
-            ok(f"pkill -f {name}  -> OK")
+            ok(f"pkill {flag} {pattern}  -> OK")
             any_killed = True
         elif result.returncode == 1:
-            info(f"pkill -f {name}  -> no processes found")
+            info(f"pkill {flag} {pattern}  -> no processes found")
         else:
-            warn(f"pkill -f {name}  -> exit code {result.returncode}")
+            warn(f"pkill {flag} {pattern}  -> exit code {result.returncode}")
     if not any_killed:
         ok("No dart/flutter processes found.")
 
@@ -269,6 +272,7 @@ def _clean_derived_data_runner(*, dry_run: bool) -> None:
     for m in matches:
         _remove(m, f"DerivedData/{os.path.basename(m)}", dry_run=dry_run)
 
+_GRADLE_DIR = ".gradle"
 
 def _clean_android(project_root, *, dry_run, confirm_fn, run_fn):
     header("Android - gradlew clean")
@@ -291,7 +295,7 @@ def _clean_android(project_root, *, dry_run, confirm_fn, run_fn):
             [gradlew, "clean", "--no-daemon"], cwd=android_dir, label="gradlew clean"
         )
         _stop_gradle_daemon(android_dir, gradlew, dry_run=dry_run)
-    _remove(os.path.join(android_dir, ".gradle"),        "android/.gradle",      dry_run=dry_run)
+    _remove(os.path.join(android_dir, _GRADLE_DIR),        "android/.gradle",      dry_run=dry_run)
     _remove(os.path.join(android_dir, "build"),          "android/build/",       dry_run=dry_run)
     _remove(os.path.join(android_dir, "app", "build"),   "android/app/build/",   dry_run=dry_run)
     _remove(os.path.join(android_dir, "app", ".cxx"),    "android/app/.cxx/",    dry_run=dry_run)
@@ -301,7 +305,7 @@ def _clean_android(project_root, *, dry_run, confirm_fn, run_fn):
 
 def _delete_gradle_cache(*, dry_run, confirm_fn):
     """Delete ~/.gradle/caches with daemon cleanup to avoid lock errors."""
-    global_cache = os.path.join(os.path.expanduser("~"), ".gradle", "caches")
+    global_cache = os.path.join(os.path.expanduser("~"), _GRADLE_DIR, "caches")
     if not os.path.isdir(global_cache):
         return
     if not dry_run:
@@ -317,6 +321,84 @@ def _delete_gradle_cache(*, dry_run, confirm_fn):
     _force_remove_dir(global_cache, "~/.gradle/caches")
 
 
+def _sdk_versions(flutter_exe: str, cwd: str) -> tuple[str, str] | None:
+    """(flutter, dart) from `flutter --version --machine` (assumes run_capture returns stdout or None)."""
+    out = run_capture([flutter_exe, "--version", "--machine"], cwd=cwd)
+    if not out:
+        return None
+    try:
+        data = json.loads(out[out.index("{"):])   # banners may precede the JSON
+    except ValueError:
+        return None
+    return str(data.get("frameworkVersion", "?")), str(data.get("dartSdkVersion", "?"))
+
+
+def _flutter_upgrade_section(flutter_exe, cwd, *, confirm_fn, run_fn, results, force=False) -> bool:
+    """Returns True only if the SDK version really changed."""
+    header("flutter upgrade")
+    if not confirm_fn("Upgrade the Flutter SDK itself (flutter upgrade)?"):
+        skip("flutter upgrade")
+        results.append(True)
+        return False
+    if not flutter_exe:
+        err(_NO_FLUTTER)
+        results.append(False)
+        return False
+    before = _sdk_versions(flutter_exe, cwd)
+    results.append(run_fn(_flutter_cmd(flutter_exe, "upgrade", *(("--force",) if force else ()))))
+    after = _sdk_versions(flutter_exe, cwd)
+    if before and after and before != after:
+        ok(f"SDK changed: Flutter {before[0]} -> {after[0]}, Dart {before[1]} -> {after[1]}")
+        return True
+    info("SDK version unchanged.")
+    return False
+
+
+def _pub_upgrade_section(flutter_exe, pub_modifiers, *, confirm_fn, run_fn, results) -> bool:
+    """Returns True if pub upgrade actually ran (it also does the 'get')."""
+    header("flutter pub upgrade --major-versions")
+    if not confirm_fn("This may introduce breaking changes. Run pub upgrade --major-versions?"):
+        skip("pub upgrade")
+        results.append(True)
+        return False
+    if not flutter_exe:
+        err(_NO_FLUTTER)
+        results.append(False)
+        return False
+    mods = [m for m in pub_modifiers if m != "--enforce-lockfile"]
+    results.append(run_fn(_flutter_cmd(flutter_exe, "pub", "upgrade", "--major-versions", *mods)))
+    return True
+
+
+def _clean_spm(project_root, cfg, *, dry_run) -> None:
+    header("Swift Package Manager")
+    if not _IS_MAC:
+        info("SwiftPM cleanup requires macOS - skipping.")
+        return
+    for sub in ("ios", "macos"):
+        if not cfg.platform_enabled(sub):
+            continue
+        d = os.path.join(project_root, sub)
+        _remove(os.path.join(d, "Flutter", "ephemeral", "Packages"), f"{sub}/Flutter/ephemeral/Packages/", dry_run=dry_run)
+        _remove(os.path.join(d, ".build"), f"{sub}/.build/", dry_run=dry_run)
+    _remove(os.path.expanduser("~/Library/Caches/org.swift.swiftpm"), "~/Library/Caches/org.swift.swiftpm", dry_run=dry_run)
+    info("Package.resolved is kept on purpose (it pins the package versions).")
+
+
+def _step_gradle_light(args, project_root, *, dry_run) -> None:
+    android_dir = os.path.join(project_root, "android")
+    if args.gradle_config_cache:
+        header("Gradle configuration cache")
+        _remove(os.path.join(android_dir, _GRADLE_DIR, "configuration-cache"),
+                "android/.gradle/configuration-cache/", dry_run=dry_run)
+    if args.gradle_stop:
+        header("Gradle daemons")
+        gradlew = _gradlew_path(android_dir) if os.path.isdir(android_dir) else None
+        if gradlew:
+            _stop_gradle_daemon(android_dir, gradlew, dry_run=dry_run)
+        else:
+            warn("gradlew not found - skipping.")
+
 def _clean_ios(project_root, cfg, *, dry_run):
     active_apple = [p for p in ("iOS", "macOS") if cfg.platform_enabled(p.lower())]
     header(f"{' + '.join(active_apple) or 'Apple'} - pod deintegrate + DerivedData")
@@ -324,15 +406,17 @@ def _clean_ios(project_root, cfg, *, dry_run):
         info("Running on Windows - iOS/macOS pod steps skipped.")
         return True
     pod_ok = True
-    if _require_pod():
-        for pod_dir, label in _pod_dirs(project_root, cfg):
+    pods = _pod_dirs(project_root, cfg)
+    if not pods:
+        info("No Podfile found (Swift Package Manager project) - CocoaPods steps skipped.")
+        pod_ok = True
+    elif _require_pod():
+        for pod_dir, label in pods:
             _remove(os.path.join(pod_dir, "Podfile.lock"), f"{label}/Podfile.lock", dry_run=dry_run)
             _remove(os.path.join(pod_dir, "Pods"), f"{label}/Pods/", dry_run=dry_run)
             if not _run_pod(["pod", "deintegrate"], cwd=pod_dir,
                             label=f"pod deintegrate ({label})", dry_run=dry_run):
                 pod_ok = False
-            _run_pod(["pod", "repo", "update"], cwd=pod_dir,
-                     label=f"pod repo update ({label})", dry_run=dry_run)
             ephemeral = os.path.join(pod_dir, "Flutter", "ephemeral")
             if os.path.isdir(ephemeral):
                 _remove(ephemeral, f"{label}/Flutter/ephemeral/", dry_run=dry_run)
@@ -352,7 +436,8 @@ def _pub_get_section(flutter_exe, project_root, cfg, pub_modifiers, *, dry_run, 
     if not success and _IS_WIN:
         warn("Tip: Flutter symlink support requires Windows Developer Mode.")
     if success and _IS_MAC:
-        pods = _pod_dirs(project_root, cfg)
+        if success and _IS_MAC and shutil.which("pod"):
+            pods = _pod_dirs(project_root, cfg)
         if pods:
             header("pod install (after pub get)")
             return _pod_install(project_root, cfg, extra_flags=[], dry_run=dry_run)
@@ -410,33 +495,6 @@ def _pub_cache_section(flutter_exe, *, dry_run, confirm_fn, run_fn, results):
     else:
         skip("pub cache clean")
         results.append(True)
-
-
-def _pub_upgrade_section(flutter_exe, pub_modifiers, *, confirm_fn, run_fn, results):
-    header("flutter pub upgrade --major-versions")
-    if not confirm_fn("This may introduce breaking changes. Run pub upgrade --major-versions?"):
-        skip("pub upgrade")
-        results.append(True)
-    elif flutter_exe:
-        mods = [m for m in pub_modifiers if m != "--enforce-lockfile"]
-        results.append(run_fn(_flutter_cmd(flutter_exe, "pub", "upgrade",
-                                           "--major-versions", *mods)))
-    else:
-        err(_NO_FLUTTER)
-        results.append(False)
-
-
-def _flutter_upgrade_section(flutter_exe, *, confirm_fn, run_fn, results, force=False):
-    header("flutter upgrade")
-    if not confirm_fn("Upgrade the Flutter SDK itself (flutter upgrade)?"):
-        skip("flutter upgrade")
-        results.append(True)
-    elif flutter_exe:
-        cmd_args = ("upgrade", "--force") if force else ("upgrade",)
-        results.append(run_fn(_flutter_cmd(flutter_exe, *cmd_args)))
-    else:
-        err(_NO_FLUTTER)
-        results.append(False)
 
 # ── 1. Kill ────────────────────────────────────────────
 def _step_kill(args, flutter_exe, *, dry_run: bool, run_all: bool) -> None:
@@ -539,43 +597,88 @@ def _print_clean_summary(results: list[bool], *, dry_run: bool) -> int:
 
 
 # ── 8. Chief Dispatcher ─────────────────────────────────────────
-def _dispatch_steps(args, cfg, flutter_exe, pub_modifiers, results, *,
-                    run_all: bool, dry_run: bool, confirm_fn, run_fn) -> None:
-    project_root = cfg.root
+def _apple_on(cfg: ProjectConfig) -> bool:
+    return cfg.platform_enabled("ios") or cfg.platform_enabled("macos")
 
-    _step_kill(args, flutter_exe, dry_run=dry_run, run_all=run_all)
-    _step_clean(args, cfg, project_root, flutter_exe, results,
-                dry_run=dry_run, run_fn=run_fn, run_all=run_all)
-    _step_build_cache(args, project_root, results, dry_run=dry_run, run_all=run_all)
 
-    if run_all or args.pub_cache:
-        _pub_cache_section(flutter_exe, dry_run=dry_run,
-                           confirm_fn=confirm_fn, run_fn=run_fn, results=results)
-    if run_all or args.android:
-        results.append(_clean_android(project_root, dry_run=dry_run,
-                                      confirm_fn=confirm_fn, run_fn=run_fn))
-    if run_all or args.ios:
-        results.append(_clean_ios(project_root, cfg, dry_run=dry_run))
-    if args.derived_data and not (run_all or args.ios):
+def _escalate_after_sdk_change(args, cfg: ProjectConfig) -> None:
+    warn("SDK changed -> escalating to a full clean (clean, build cache, native, pub get).")
+    args.clean = args.build_cache = args.get = True
+    args.android = args.android or cfg.platform_enabled("android")
+    args.ios = args.ios or (_apple_on(cfg) and not _IS_WIN)
+
+
+def _step_sdk_upgrade(args, cfg, flutter_exe, results, *, run_all, confirm_fn, run_fn) -> None:
+    """SDK first: everything after it must run on the NEW toolchain."""
+    if not args.flutter_upgrade:
+        return
+    changed = _flutter_upgrade_section(flutter_exe, cfg.root, confirm_fn=confirm_fn, run_fn=run_fn,
+                                       results=results, force=args.flutter_upgrade_force)
+    if changed and not run_all:
+        _escalate_after_sdk_change(args, cfg)
+
+
+def _step_native(args, cfg, results, *, run_all, dry_run, confirm_fn, run_fn) -> None:
+    do_android = (run_all or args.android) and cfg.platform_enabled("android")
+    do_ios = (run_all or args.ios) and _apple_on(cfg)
+    if do_android:
+        results.append(_clean_android(cfg.root, dry_run=dry_run, confirm_fn=confirm_fn, run_fn=run_fn))
+    if do_ios:
+        results.append(_clean_ios(cfg.root, cfg, dry_run=dry_run))
+    if args.spm_reset or (do_ios and _IS_MAC):
+        _clean_spm(cfg.root, cfg, dry_run=dry_run)
+    if args.derived_data and not do_ios:
         header("Delete Xcode DerivedData/Runner-*")
         _clean_derived_data_runner(dry_run=dry_run)
-    if run_all or args.get:
-        results.append(_pub_get_section(flutter_exe, project_root, cfg,
-                                        pub_modifiers, dry_run=dry_run, run_fn=run_fn))
-    if args.upgrade:
-        _pub_upgrade_section(flutter_exe, pub_modifiers,
-                             confirm_fn=confirm_fn, run_fn=run_fn, results=results)
 
+
+def _step_pub(args, cfg, flutter_exe, pub_modifiers, results, *, run_all, dry_run, confirm_fn, run_fn) -> None:
+    upgraded = False
+    if args.upgrade:
+        upgraded = _pub_upgrade_section(flutter_exe, pub_modifiers, confirm_fn=confirm_fn,
+                                        run_fn=run_fn, results=results)
+    if (run_all or args.get) and not upgraded:
+        results.append(_pub_get_section(flutter_exe, cfg.root, cfg, pub_modifiers,
+                                        dry_run=dry_run, run_fn=run_fn))
     _step_pub_extras(args, flutter_exe, pub_modifiers, results, run_fn=run_fn)
 
-    if args.flutter_upgrade:
-        _flutter_upgrade_section(flutter_exe, confirm_fn=confirm_fn,
-                             run_fn=run_fn, results=results,
-                             force=args.flutter_upgrade_force)
 
-    _step_cocoapods(args, project_root, cfg, results, dry_run=dry_run)
-    _step_open_xcode(args, project_root, run_fn=run_fn)
+def _dispatch_steps(args, cfg, flutter_exe, pub_modifiers, results, *,
+                    run_all, dry_run, confirm_fn, run_fn) -> None:
+    root = cfg.root
+    _step_kill(args, flutter_exe, dry_run=dry_run, run_all=run_all)
+    _step_sdk_upgrade(args, cfg, flutter_exe, results, run_all=run_all, confirm_fn=confirm_fn, run_fn=run_fn)
+    _step_clean(args, cfg, root, flutter_exe, results, dry_run=dry_run, run_fn=run_fn, run_all=run_all)
+    _step_build_cache(args, root, results, dry_run=dry_run, run_all=run_all)
+    _step_gradle_light(args, root, dry_run=dry_run)
+    if run_all or args.pub_cache:
+        _pub_cache_section(flutter_exe, dry_run=dry_run, confirm_fn=confirm_fn, run_fn=run_fn, results=results)
+    _step_native(args, cfg, results, run_all=run_all, dry_run=dry_run, confirm_fn=confirm_fn, run_fn=run_fn)
+    _step_pub(args, cfg, flutter_exe, pub_modifiers, results, run_all=run_all, dry_run=dry_run,
+              confirm_fn=confirm_fn, run_fn=run_fn)
+    _step_cocoapods(args, root, cfg, results, dry_run=dry_run)
+    _step_open_xcode(args, root, run_fn=run_fn)
 
+_SELECTIVE = (
+    "kill", "clean", "build_cache", "android", "ios", "derived_data", "get", "pub_cache",
+    "upgrade", "flutter_upgrade", "pub_outdated", "pub_deps", "upgrade_dry_run",
+    "pod_install", "pod_repo_update", "pod_clean_install", "pod_verbose", "pod_update",
+    "pod_update_no_repo", "pod_deintegrate", "pod_cache_clean", "pod_repo_list", "pod_env",
+    "open_xcode", "spm_reset", "gradle_config_cache", "gradle_stop",
+)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="ftk clean", description="Flutter clean & reinstall")
+    for flag in ("--yes", "-y"), ("--dry-run",), ("--no-kill",), ("--flutter-upgrade-force",), \
+                ("--no-precompile",), ("--no-example",):
+        parser.add_argument(*flag, action="store_true")
+    for name in _SELECTIVE:
+        parser.add_argument("--" + name.replace("_", "-"), action="store_true")
+    pub_res = parser.add_mutually_exclusive_group()
+    pub_res.add_argument("--pub-offline", action="store_true")
+    pub_res.add_argument("--pub-enforce-lockfile", action="store_true")
+    return parser
 
 # ── 9. run() - Just need to hook it up and configure it ────────────────────
 def run(cfg: ProjectConfig, argv: list[str]) -> int:
@@ -613,7 +716,10 @@ def run(cfg: ProjectConfig, argv: list[str]) -> int:
     parser.add_argument("--pod-env", action="store_true")
     parser.add_argument("--open-xcode", action="store_true")
     parser.add_argument("--no-kill", action="store_true")
-    args = parser.parse_args(argv)
+    parser.add_argument("--spm-reset", action="store_true")
+    parser.add_argument("--gradle-config-cache", action="store_true")
+    parser.add_argument("--gradle-stop", action="store_true")
+    args = _build_parser().parse_args(argv)
 
     dry_run      = args.dry_run
     project_root = cfg.root
@@ -623,24 +729,15 @@ def run(cfg: ProjectConfig, argv: list[str]) -> int:
         return confirm(prompt, auto_yes=args.yes, dry_run=dry_run)
 
     def _run(cmd, cwd=None, label=None):
-        return run_cmd(cmd, cwd=cwd or project_root, label=label, dry_run=dry_run)
+        return run_cmd(cmd, cwd=cwd or project_root, label=label, dry_run=dry_run, no_stdin=True)
 
     print(f"\n{C.BOLD}{C.CYAN}{'=' * 60}{C.RESET}")
     print(f"{C.BOLD}{C.CYAN}  Flutter Clean & Reinstall{C.RESET}")
     print(f"{C.BOLD}{C.CYAN}{'=' * 60}{C.RESET}")
     info(f"Project root : {project_root}")
 
-    selective_flags = [
-        args.kill, args.clean, args.build_cache, args.android, args.ios,
-        args.derived_data, args.get, args.pub_cache,
-        args.upgrade, args.flutter_upgrade,
-        args.pub_outdated, args.pub_deps, args.upgrade_dry_run,
-        args.pod_install, args.pod_repo_update, args.pod_clean_install, args.pod_verbose,
-        args.pod_update, args.pod_update_no_repo, args.pod_deintegrate,
-        args.pod_cache_clean, args.pod_repo_list, args.pod_env, args.open_xcode,
-    ]
     pub_modifiers = _build_pub_modifiers(args)
-    run_all = not any(selective_flags)
+    run_all = not any(getattr(args, n) for n in _SELECTIVE)
     info(f"Mode         : {'FULL RESET' if run_all else 'selective'}{'  [DRY RUN]' if dry_run else ''}")
     if flutter_exe:
         ok(f"Flutter found: {flutter_exe}")

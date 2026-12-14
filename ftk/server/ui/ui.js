@@ -151,7 +151,9 @@
         "--no-backup": "Skip remote backup before uploading. Faster but no rollback option!",
         "--list-targets": "List all configured deploy targets and their status, then exit.",
         "deploy": "Show Deploy usage.",
-        "--format zip": "Universal ZIP archive. Works everywhere, decent compression.",
+        "--format zip": "Universal ZIP archive, not encrypted. Opens everywhere.",
+        "--format zip-aes": "ZIP with AES-256 encryption (password from ftk.yaml). Windows Explorer and macOS Archive Utility cannot open AES zips - use 7-Zip, WinZip or Keka.",
+        "--format 7z": "7-Zip archive. With a password in ftk.yaml the headers are encrypted too; without one it is not encrypted.",
         "--format tar.gz": "TAR + GZip. Fast compression, good ratio. Standard on Unix.",
         "--format tar.bz2": "TAR + BZip2. Slower than gzip, slightly better ratio.",
         "--format tar.xz": "TAR + XZ. Best compression ratio, but significantly slower.",
@@ -185,7 +187,6 @@
         "--pod-env": "Runs `pod env` - shows CocoaPods environment info.",
         "--open-xcode": "Opens ios/Runner.xcworkspace in Xcode after operations.",
         "--mac-setup": "Configures Flutter PATH, Xcode, Rosetta, CocoaPods and opens workspaces.",
-        "--format 7z": "7-Zip archive with encrypted headers. Best security + good compression.",
         "--format tar.zst": "TAR + Zstandard. Modern format: near-xz ratio at gz speed.",
         "--firebase": "Checks Firebase CLI login status and lists available projects.",
         "--build": "Runs `dart run build_runner build` once. Generates all annotated code (freezed, json_serializable, injectable, drift, etc.).",
@@ -483,6 +484,7 @@
     });
     // Logo -> Welcom
     logoBtn.addEventListener("click", () => {
+        bus.emit("output:cleared");
         if (running) { return; }
         if (outputCollapsed) {
             outputCollapsed = false;
@@ -517,6 +519,7 @@
         }
         document.body.classList.add("welcome-mode");
         syncButtons();
+        bus.emit("cmd:selected", null);
     });
     function checkBusy() {
         fetch("/api/status")
@@ -536,6 +539,7 @@
             loadConfig();
             checkBusy();
             refreshProjectSwitcher();
+            bus.emit("ws:open");
         };
         ws.onclose = () => {
             wsDot.className = "dot off";
@@ -549,11 +553,13 @@
             runningCmd = null;
             running = false;
             syncButtons();
+            bus.emit("ws:close");
             setTimeout(connectWs, 2500);
         };
         ws.onmessage = (e) => handleMsg(JSON.parse(e.data));
     }
     function handleMsg(msg) {
+        bus.emit("ws:msg", msg);
         switch (msg.type) {
             case "start":
                 sbProgress.textContent = "";
@@ -683,6 +689,7 @@
                 config = data;
                 meta.textContent = `${config.platform} • ${config.project_root}`;
                 renderSidebar();
+                bus.emit("config:loaded", config);
             })
             .catch(err => {
                 meta.textContent = "Config load failed";
@@ -710,6 +717,10 @@
             navEl.appendChild(btn);
         }
         syncSidebarCollapse();
+        // renderSidebar() runs again on every reconnect: put back what the rebuild wiped
+        for (const b of navEl.querySelectorAll(".cmd-btn")) { b.classList.toggle("active", b.dataset.cmd === activeCmd); }
+        if (running && runningCmd) { setRunningBtn(runningCmd, true); }
+        for (const key of Object.keys(cmdLineCounts)) { updateCmdBadge(key); }
     }
     function selectCmd(name) {
         document.body.classList.remove("welcome-mode");
@@ -740,6 +751,7 @@
         syncPreview();
         syncButtons();
         updateRunBtnTooltip(name);
+        bus.emit("cmd:selected", name);
     }
     // Render config panel
     function renderOptRowDOM(opt, name, gi, oi) {
@@ -806,6 +818,9 @@
                 const opt = document.createElement("option");
                 opt.value = o.flag;
                 opt.textContent = o.label;
+                if (o.disabled) { opt.disabled = true; }
+                const tip = o.tip || FLAG_TIPS[o.flag];
+                if (tip) { opt.title = tip; }
                 sel.appendChild(opt);
             });
             groupEl.appendChild(sel);
@@ -1005,15 +1020,17 @@
     }
     function renderConfigPanel(cmd, name) {
         if (cmd.type === "notes") { renderNotesPanel(cmd); return; }
+        if (panelRenderers[cmd.type]) { renderCustomPanel(cmd, name); return; }
         if (cmd.static) { renderStaticPanel(cmd); return; }
+        activeConfig = cmd;
+        configEl.innerHTML = "";
         if (cmd.warning) {
+            // used to be appended *before* the clear above, so it never showed up
             const banner = document.createElement("div");
             banner.className = "cmd-warning-banner";
             banner.textContent = cmd.warning;
             configEl.appendChild(banner);
         }
-        activeConfig = cmd;
-        configEl.innerHTML = "";
         const h2 = document.createElement("h2");
         h2.textContent = cmd.title;
         configEl.appendChild(h2);
@@ -1127,6 +1144,7 @@
         attachTooltips();
         syncBuildConstraints();
         syncCleanConstraints();
+        bus.emit("config:rendered", { cmd, name });
     }
     function renderDynamicFolders(grp, groupEl, name, gi) {
         const loadingEl = document.createElement("div");
@@ -1174,6 +1192,7 @@
             groupEl.appendChild(row);
         });
         wireFolderEvents(groupEl);
+        bus.emit("config:folders", { name });
         syncPreview();
     }
     function normalizeFolder(f) {
@@ -1343,6 +1362,7 @@
         if (activeConfig?.static) { prevEl.textContent = ""; return; }
         const script = config.commands[activeCmd].script;
         const display = buildDisplayArgs(buildArgs());
+        bus.emit("preview:sync");
         const scriptPath = `tool/python/${script}`;
         prevEl.textContent = `$ ${[config.python, scriptPath, ...display].join(" ")}`;
     }
@@ -1383,6 +1403,7 @@
     });
     // Run
     function executeRun(command, args) {
+        bus.emit("output:cleared");
         if (autoClearEnabled && outEl.hasChildNodes()) {
             outEl.innerHTML = "";
             clearStatusBar();
@@ -1445,6 +1466,7 @@
                 runBtn.title = "Run command (Ctrl+Enter)";
                 if (activeCmd) { localStorage.removeItem(`toolkit-lastrun-${activeCmd}`); }
                 syncButtons();
+                bus.emit("output:cleared");
             },
         });
     });
@@ -1640,6 +1662,7 @@
         collapseConfigBtn.disabled = !activeCmd;
         collapseOutBtn.disabled = !activeCmd;
         filterToggleBtn.disabled = !hasOut;
+        bus.emit("buttons:sync");
     }
     scrollTopBtn.addEventListener("click", () => { outEl.scrollTop = 0; autoScroll = false; syncScrollBtn(); });
     scrollBotBtn.addEventListener("click", () => { outEl.scrollTop = outEl.scrollHeight; autoScroll = true; syncScrollBtn(); });
@@ -1695,6 +1718,7 @@
         syncButtons();
         undoBtn.classList.add("restored");
         setTimeout(() => undoBtn.classList.remove("restored"), 600);
+        bus.emit("output:restored");
     }
     function handleCtrlZ() { performUndo(); }
     undoBtn.addEventListener("click", performUndo);
@@ -1724,23 +1748,27 @@
         }
     });
     // Reset service
+    function parseRestartResponse(r) {
+        return r.json().catch(() => ({ ok: false, reason: `HTTP ${r.status}` }));
+    }
+    function reportRestart(d) {
+        if (d.ok) { appendLine("Restarting server...", "line-info"); }
+        else { appendLine(`⚠ Cannot restart: ${d.reason}`, "line-warn"); }
+    }
+    function requestRestart() {
+        fetch("/api/restart", { method: "POST" })
+            .then(parseRestartResponse)
+            .then(reportRestart)
+            .catch(() => appendLine("⚠ Restart request failed", "line-warn"));
+    }
     const restartBtn = $("restart-btn");
-    restartBtn.addEventListener("click", () => {
-        askConfirm({
-            title: "Restart server",
-            message: "Restart the toolkit server? The page will reconnect automatically.",
-            okLabel: "Restart (Enter)",
-            cancelLabel: "Cancel (ESC)",
-            onOk: () => {
-                fetch("/api/restart", { method: "POST" })
-                    .then(r => r.json())
-                    .then(d => {
-                        if (!d.ok) { appendLine(`⚠ Cannot restart: ${d.reason}`, "line-warn"); }
-                    })
-                    .catch(() => { });
-            }
-        });
-    });
+    restartBtn.addEventListener("click", () => askConfirm({
+        title: "Restart server",
+        message: "Restart the toolkit server? The page will reconnect automatically.",
+        okLabel: "Restart (Enter)",
+        cancelLabel: "Cancel (ESC)",
+        onOk: requestRestart,
+    }));
     // Project switcher
     const projectSwitcher = $("project-switcher");
     function refreshProjectSwitcher() {
@@ -1788,6 +1816,45 @@
         tick();
         clockTimer = setInterval(tick, 1000);
     }
+    // ---- Feature API: lets /features/*.js extend this UI without editing this file ----
+    const listeners = {};
+    const bus = {
+        on(type, fn) {
+            if (!listeners[type]) {
+                listeners[type] = [];
+            }
+            listeners[type].push(fn);
+        },
+        emit(type, detail) {
+            for (const fn of listeners[type] ?? []) {
+                try { fn(detail); } catch (err) { console.error(`FTK: "${type}" handler failed`, err); }
+            }
+        },
+    };
+    const panelRenderers = {};
+    function renderCustomPanel(cmd, name) {
+        activeConfig = cmd;
+        configEl.innerHTML = "";
+        renderHeader(cmd);
+        try { panelRenderers[cmd.type](cmd, name, configEl); }
+        catch (err) { console.error(`FTK: panel "${cmd.type}" failed`, err); }
+    }
+    const api = Object.freeze({
+        $, bus, kbd, configEl, ctrlEl,
+        getConfig: () => config,
+        getActiveCmd: () => activeCmd,
+        getActiveConfig: () => activeConfig,
+        isRunning: () => running,
+        isConnected: () => ws?.readyState === 1,
+        buildArgs, syncPreview, executeRun, askConfirm, appendLine, selectCmd,
+        registerPanel(type, fn) { panelRenderers[type] = fn; },
+    });
+    globalThis.FTK = api;
+    function loadFeatures() {
+        import("./features/main.js")
+            .then((m) => m.init(api))
+            .catch((err) => console.warn("FTK: optional UI features not loaded:", err));
+    }
     function init() {
         document.body.classList.add("welcome-mode");
         startClock();
@@ -1801,6 +1868,7 @@
         requestNotifyPermission();
         syncAutoClearBtn();
         syncSoundBtn();
+        loadFeatures();
     }
     init();
 }();

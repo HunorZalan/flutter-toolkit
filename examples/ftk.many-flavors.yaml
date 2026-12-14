@@ -1,0 +1,115 @@
+# Example: one codebase, many flavors (white-label app), web + Android + iOS.
+# Repeat the `flavors:` entry for every flavor; only flavors that have a
+# `deploy:` entry can be deployed (the others are greyed out in the Deploy tab).
+
+project:
+  id: whitelabel-app
+  name: WhiteLabel App
+
+languages: [en, hu, ro]
+
+paths:
+  lib_dir: lib
+  translation_dir: assets/translations
+  keys_file: lib/helpers/constants/translation_keys.dart
+  entry_points: [lib/main.dart]
+  web_post_build_files:
+    - favicon.ico
+    - favicon.png
+    - firebase-messaging-sw.js
+    - index.html
+    - manifest.json
+
+build:
+  default_mode: release
+  no_obfuscate: false
+
+commands:
+  clean: true
+  build: true
+  info: true
+  analyze: true
+  codegen: false          # no pigeon / build_runner here
+  test: false
+  unused: true
+  translations: true
+  icons: true
+  deploy: true
+  backup: true
+  sonar: true
+  run: true
+  notes: true
+  help: true
+  queue: true
+
+platforms:
+  web: true
+  android: true
+  ios: true
+  windows: false
+  macos: false
+  linux: false
+
+flavors:
+  - name: alpha
+    display_name: Alpha
+    ios_info_plist: Info-Alpha.plist
+    ios_config_dir: alpha
+    web_new_prefix: false         # base-href /alpha/
+    adaptive_bg: "#EAF1FF"
+    notification_color: "#104099"
+  - name: beta
+    display_name: Beta
+    ios_info_plist: Info-Beta.plist
+    ios_config_dir: beta
+    web_new_prefix: false
+    adaptive_bg: "#F7FCE3"
+    notification_color: "#C9E202"
+  - name: gamma
+    display_name: Gamma
+    ios_info_plist: Info-Gamma.plist
+    ios_config_dir: gamma
+    web_new_prefix: false
+    adaptive_bg: "#F9EEF1"
+    notification_color: "#721025"
+  # ... one entry per flavor
+
+default_flavor: alpha
+
+analyze:
+  fix_codes: [directives_ordering, unused_import, unnecessary_import, use_super_parameters]
+
+integrations:
+  server:
+    host: 127.0.0.1
+    port: 8742
+    log_dir: log
+    notes_file: log/note.txt
+
+  backup:
+    default_format: 7z
+    password_env: WHITELABEL_BACKUP_PASSWORD
+
+  # Only alpha and beta are deployed to the web; gamma is mobile-only.
+  deploy:
+    - flavor: alpha
+      host: ftp.example.com
+      user: alpha@example.com
+      password_env: ALPHA_FTP_PASS      # one variable per target - do not copy-paste the same name
+      remote_path: /alpha/
+      protocol: ftps
+      port: 21
+      passive: true
+    - flavor: beta
+      host: ftp.example.com
+      user: beta@example.com
+      password_env: BETA_FTP_PASS
+      remote_path: /beta/
+      protocol: ftps
+      port: 21
+      passive: true
+
+  # Optional and EXPERIMENTAL (see INSTALL.md): upload symbols after obfuscated builds.
+  # crashlytics:
+  #   apps:
+  #     alpha: {android: "1:1234567890:android:aaaa", ios: "1:1234567890:ios:aaaa"}

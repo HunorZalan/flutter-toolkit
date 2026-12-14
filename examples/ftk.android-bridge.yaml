@@ -1,0 +1,64 @@
+# Example: single-flavor, Android-only app with a Pigeon platform bridge
+# (no build_runner). Pigeon output is regenerated automatically before builds.
+
+project:
+  id: my-android-app
+  name: My Android App
+
+languages: [en, hu, ro]
+
+paths:
+  lib_dir: lib
+  translation_dir: assets/translations
+  keys_file: lib/helpers/constants/translation_keys.dart
+  entry_points: [lib/main.dart]
+
+build:
+  default_mode: release
+  no_obfuscate: true        # readable Dart traces; native code is shrunk by R8
+
+commands:
+  clean: true
+  build: true
+  info: true
+  analyze: true
+  codegen: true             # appears because pigeons/*.dart exists
+  test: false
+  unused: true
+  translations: true
+  icons: false              # icons come from your own script; ftk would overwrite them
+  deploy: false
+  backup: true
+  sonar: false
+  run: true
+  notes: true
+  help: true
+
+platforms:
+  web: false
+  android: true
+  ios: false
+  windows: false
+  macos: false
+  linux: false
+
+codegen:
+  pigeon: [pigeons/engine_api.dart]   # or leave empty to auto-detect pigeons/*.dart
+  auto_before_build: true
+  custom:
+    l10n: flutter gen-l10n
+    icons: [dart, run, flutter_launcher_icons]
+
+analyze:
+  fix_codes: [directives_ordering, unused_import, unnecessary_import, use_super_parameters]
+
+integrations:
+  server:
+    host: 127.0.0.1
+    port: 8742
+    log_dir: log
+    notes_file: log/note.txt
+
+  backup:
+    default_format: zip-aes
+    password_env: MYAPP_BACKUP_PASSWORD   # never put the password in this file

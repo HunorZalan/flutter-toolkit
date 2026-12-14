@@ -1,4 +1,4 @@
-"""Translation validator (13 checks)."""
+"""Translation validator (17 checks)."""
 from __future__ import annotations
 import argparse
 import json
@@ -12,6 +12,136 @@ from ftk.config import ProjectConfig
 
 
 ANY_DART_RE = re.compile(r"""['"]([^'"]*\.dart)['"]""")
+_PLURAL_KEYS = {"zero", "one", "two", "few", "many", "other"}
+_GENDER_KEYS = {"male", "female", "other"}
+_PH_NAMED_RE = re.compile(r"\{(\w+)\}")           # {name}, {count}
+_PH_ANY_RE = re.compile(r"\{\w*\}")               # {name} and {}
+_LINK_RE = re.compile(r"@(?:\.\w+)?:([\w.]+)")    # @:key, @.upper:key
+_LETTER_RE = re.compile(r"[^\W\d_]")
+
+
+class _Entry(str):
+    """A translation value. Works as a normal str (all old checks keep working),
+    but remembers its JSON shape: text / plural / gender / list / empty."""
+    kind: str
+    forms: dict[str, str]
+
+    def __new__(cls, text: str, kind: str = "text", forms: dict[str, str] | None = None):
+        obj = super().__new__(cls, text)
+        obj.kind = kind
+        obj.forms = forms or {}
+        return obj
+
+
+def _kind(v) -> str:
+    return getattr(v, "kind", "text")
+
+
+def _forms(v) -> dict[str, str]:
+    """Plain text counts as a single form named ''."""
+    return getattr(v, "forms", None) or {"": str(v)}
+
+
+def _comparable(v) -> bool:
+    """False for values that are expected to be equal in every language
+    (pure @: links, '{count}', '(c)', '...')."""
+    for t in _forms(v).values():
+        t = t.strip()
+        if _LINK_RE.fullmatch(t):
+            continue
+        if _LETTER_RE.search(_PH_ANY_RE.sub("", t)):
+            return True
+    return False
+
+
+def _placeholder_sig(v) -> tuple[frozenset[str], int]:
+    """Named placeholders (union of all forms) + max count of positional {}."""
+    named: set[str] = set()
+    positional = 0
+    for t in _forms(v).values():
+        named |= set(_PH_NAMED_RE.findall(t))
+        positional = max(positional, t.count("{}"))
+    return frozenset(named), positional
+
+
+def _fmt_sig(sig) -> str:
+    named, pos = sig
+    return f"{sorted(named)}" + (f" + {pos}x {{}}" if pos else "")
+
+
+def _dict_kind(v: dict) -> str | None:
+    """'plural' / 'gender' for form objects, None for a normal nested group."""
+    if not v or not all(isinstance(t, str) for t in v.values()):
+        return None
+    keys = set(v)
+    if keys <= _PLURAL_KEYS:
+        return "plural"
+    if keys <= _GENDER_KEYS and keys & {"male", "female"}:
+        return "gender"
+    return None
+
+
+def _entry_for_dict(v: dict) -> _Entry | None:
+    if not v:
+        return _Entry("", "empty")
+    kind = _dict_kind(v)
+    if kind:
+        forms = {c: v[c] for c in sorted(v)}
+        return _Entry(" | ".join(f"{c}: {t}" for c, t in forms.items()), kind, forms)
+    return None
+
+
+def _entry_for_list(v: list) -> _Entry | None:
+    if not v:
+        return _Entry("", "empty")
+    if all(isinstance(x, str) for x in v):
+        return _Entry(" | ".join(v), "list", {str(i): t for i, t in enumerate(v)})
+    return None
+
+
+def _entry_for_scalar(v) -> _Entry:
+    if isinstance(v, str):
+        return _Entry(v)
+    return _Entry("", "empty") if v is None else _Entry(str(v))
+
+
+def _split_value(v):
+    """(entry, children): the value itself, or a dict to descend into."""
+    if isinstance(v, dict):
+        entry = _entry_for_dict(v)
+        return entry, (None if entry else v)
+    if isinstance(v, list):
+        entry = _entry_for_list(v)
+        return entry, (None if entry else {str(i): x for i, x in enumerate(v)})
+    return _entry_for_scalar(v), None
+
+
+def _put(out: dict, problems: list[str], key: str, entry: _Entry) -> None:
+    if key in out:
+        problems.append(f"'{key}' is defined twice (flat key collides with a nested object)")
+    out[key] = entry
+
+
+def _flatten(data: dict, problems: list[str], prefix: str = "") -> dict[str, _Entry]:
+    out: dict[str, _Entry] = {}
+    for k, v in data.items():
+        if not prefix and k.startswith("@"):          # ARB metadata
+            continue
+        key = f"{prefix}{k}"
+        entry, children = _split_value(v)
+        if entry is not None:
+            _put(out, problems, key, entry)
+            continue
+        for sk, sv in _flatten(children, problems, f"{key}.").items():
+            _put(out, problems, sk, sv)
+    return out
+
+
+def _iter_texts(data: dict):
+    """Label only for messages. Never used as a dict key."""
+    for k, v in sorted(data.items()):
+        for f, t in _forms(v).items():
+            yield (f"{k}[{f}]" if f else k), t
 
 
 def _parse_imports(file_path: str, lib_dir: str) -> list[str]:
@@ -63,7 +193,7 @@ def _check_identical(translations: dict) -> int:
     for k in sorted(_all_keys(translations)):
         for l1, l2 in pairs:
             v1, v2 = translations[l1].get(k), translations[l2].get(k)
-            if v1 and v2 and v1 == v2:
+            if v1 and v2 and v1 == v2 and _comparable(v1):
                 preview = v1[:60] + ("..." if len(v1) > 60 else "")
                 warn(f"'{k}'  [{l1} == {l2}]  \"{preview}\"")
                 c += 1
@@ -73,7 +203,8 @@ def _check_identical(translations: dict) -> int:
 def _duplicates_in_language(lang: str, data: dict) -> int:
     v2k: dict = defaultdict(list)
     for k, v in data.items():
-        v2k[v].append(k)
+        if _comparable(v):
+            v2k[v].append(k)
     c = 0
     for val, ks in v2k.items():
         if len(ks) > 1:
@@ -94,14 +225,14 @@ def _check_placeholders(translations: dict) -> int:
     """Check 10: placeholder consistency across languages."""
     c = 0
     for k in sorted(_all_keys(translations)):
-        per_lang = {l: set(re.findall(r"\{(\w+)\}", translations[l].get(k, "")))
+        per_lang = {l: _placeholder_sig(translations[l][k])
                     for l in translations if k in translations[l]}
         if not per_lang:
             continue
         ref = next(iter(per_lang.values()))
-        for l, ph in per_lang.items():
-            if ph != ref:
-                err(f"'{k}' [{l}] placeholder mismatch: expected {sorted(ref)}, got {sorted(ph)}")
+        for l, sig in per_lang.items():
+            if sig != ref:
+                err(f"'{k}' [{l}] placeholder mismatch: expected {_fmt_sig(ref)}, got {_fmt_sig(sig)}")
                 c += 1
     return c
 
@@ -172,6 +303,7 @@ def _check_usage(dart_keys, reachable_content, unreachable_content):
         f"'{n}' -> never referenced in lib"
         for n in sorted(dart_keys)
         if n not in reachable_content and n not in unreachable_content
+        # re.search(rf"\.{n}\b", content)
     ]
 
     dead = [
@@ -217,21 +349,11 @@ def _report_count(header_title: str, count: int, ok_msg: str):
 
 
 def _check_empty_values(translations):
-    issues = []
-
-    for lang, data in translations.items():
-        for k, v in sorted(data.items()):
-            if not v or not v.strip():
-                issues.append(f"[{lang}] '{k}' -> empty value")
-
-    header("9 - Empty or whitespace-only values")
-    for i in issues:
-        err(i)
-
-    if not issues:
-        ok("No empty translation values.")
-
-    return len(issues)
+    issues = [f"[{lang}] '{label}' -> empty value"
+              for lang, data in translations.items()
+              for label, t in _iter_texts(data) if not t.strip()]
+    return _report("9 - Empty or whitespace-only values", issues,
+                   "No empty translation values.", err)
 
 
 def _check_naming(dart_keys):
@@ -252,21 +374,11 @@ def _check_naming(dart_keys):
 
 
 def _check_whitespace(translations):
-    issues = []
-
-    for lang, data in translations.items():
-        for k, v in sorted(data.items()):
-            if v != v.strip():
-                issues.append(f"[{lang}] '{k}' -> whitespace around value")
-
-    header("12 - Leading or trailing whitespace")
-    for i in issues:
-        warn(i)
-
-    if not issues:
-        ok("No leading or trailing whitespace found.")
-
-    return len(issues)
+    issues = [f"[{lang}] '{label}' -> whitespace around value"
+              for lang, data in translations.items()
+              for label, t in _iter_texts(data) if t != t.strip()]
+    return _report("12 - Leading or trailing whitespace", issues,
+                   "No leading or trailing whitespace found.", warn)
 
 
 def _run_quality_checks(dart_keys, translations):
@@ -284,21 +396,14 @@ def _run_quality_checks(dart_keys, translations):
         ok("No duplicate values within any language.")
     total += c
 
-    header("9 - Empty or whitespace-only values")
     total += _check_empty_values(translations)
-
     header("10 - Placeholder consistency")
     c = _check_placeholders(translations)
     if c == 0:
         ok("All placeholders are consistent.")
     total += c
-
-    header("11 - Naming convention (camelCase)")
     total += _check_naming(dart_keys)
-
-    header("12 - Leading or trailing whitespace")
     total += _check_whitespace(translations)
-
     return total
 
 
@@ -317,18 +422,38 @@ def _check_unreachable_dart(existing, unreachable, lib_dir, root):
     return len(un)
 
 
-def _load_translations(trans_dir, langs):
-    translations: dict[str, dict] = {}
+def _dup_hook(dups: list[str]):
+    def hook(pairs):
+        d = {}
+        for k, v in pairs:
+            if k in d:
+                dups.append(k)
+            d[k] = v
+        return d
+    return hook
 
+
+def _load_translations(trans_dir, langs, problems):
+    translations: dict[str, dict] = {}
     for lang in langs:
         path = os.path.join(trans_dir, f"{lang}.json")
         if not os.path.isfile(path):
             err(f"{path} not found!")
             return None
-
-        with open(path, encoding="utf-8") as f:
-            translations[lang] = json.load(f)
-
+        dups: list[str] = []
+        try:
+            with open(path, encoding="utf-8-sig") as f:   # -sig: Windows BOM
+                raw = json.load(f, object_pairs_hook=_dup_hook(dups))
+        except json.JSONDecodeError as exc:
+            err(f"{path}: invalid JSON ({exc})")
+            return None
+        if not isinstance(raw, dict):
+            err(f"{path}: top level must be an object.")
+            return None
+        local: list[str] = []
+        translations[lang] = _flatten(raw, local)
+        problems.extend(f"[{lang}] {m}" for m in local)
+        problems.extend(f"[{lang}] duplicate JSON key '{k}' (the last one silently wins)" for k in dups)
     return translations
 
 
@@ -338,11 +463,11 @@ def _load_dart_keys(keys_file):
         return None
 
     dart_keys: dict[str, str] = {}
-    pattern = re.compile(r"static\s+const\s+(\w+)\s*=\s*'([^']+)'", re.DOTALL)
+    pattern = re.compile(r"static\s+const\s+(?:String\s+)?(\w+)\s*=\s*(['\"])(.+?)\2")
 
     with open(keys_file, encoding="utf-8") as f:
         for m in pattern.finditer(f.read()):
-            dart_keys[m.group(1)] = m.group(2)
+            dart_keys[m.group(1)] = m.group(3)
 
     return dart_keys
 
@@ -387,6 +512,48 @@ def _build_contents(keys_file, entry_points, lib_dir):
         read_all(unreachable),
     )
 
+def _check_structure(translations):
+    """Check 15: the same key must have the same JSON shape in every language."""
+    issues = []
+    for k in sorted(_all_keys(translations)):
+        kinds = {l: _kind(translations[l][k]) for l in translations if k in translations[l]}
+        kinds = {l: kd for l, kd in kinds.items() if kd != "empty"}   # empties: check 9
+        if len(set(kinds.values())) > 1:
+            issues.append(f"'{k}' -> " + ", ".join(f"{l}={kd}" for l, kd in kinds.items()))
+    return _report("15 - Same key, different JSON shape", issues,
+                   "All keys have the same shape in every language.", err)
+
+
+def _check_forms(translations):
+    """Check 16: plural / gender objects need an 'other' fallback."""
+    issues = [f"[{lang}] '{k}' -> {_kind(v)} has no 'other' fallback"
+              for lang, data in translations.items()
+              for k, v in sorted(data.items())
+              if _kind(v) in ("plural", "gender") and "other" not in v.forms]
+    return _report("16 - Plural / gender forms", issues,
+                   "All plural/gender entries have an 'other' form.", warn)
+
+
+def _check_links(translations):
+    """Check 17: @:key links must point to an existing key."""
+    issues = []
+    for lang, data in translations.items():
+        for k, v in sorted(data.items()):
+            for t in _forms(v).values():
+                for target in _LINK_RE.findall(t):
+                    if target.rstrip(".") not in data:
+                        issues.append(f"[{lang}] '{k}' -> links to missing key '{target.rstrip('.')}'")
+    return _report("17 - Broken @: links", issues, "All links resolve.", err)
+
+
+def _run_structure_checks(translations, problems):
+    total = _report("14 - JSON file problems (duplicate / colliding keys)", problems,
+                    "No duplicate or colliding keys.", err)
+    total += _check_structure(translations)
+    total += _check_forms(translations)
+    total += _check_links(translations)
+    return total
+
 
 def run(cfg: ProjectConfig, argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="ftk translations", description="Validate translation JSONs")
@@ -406,7 +573,8 @@ def run(cfg: ProjectConfig, argv: list[str]) -> int:
     info(f"Translations: {trans_dir}")
     info(f"Languages:    {langs}")
 
-    translations = _load_translations(trans_dir, langs)
+    problems: list[str] = []
+    translations = _load_translations(trans_dir, langs, problems)
     if translations is None:
         return 1
 
@@ -414,6 +582,7 @@ def run(cfg: ProjectConfig, argv: list[str]) -> int:
     if dart_keys is None:
         return 1
 
+    # print(list(translations[langs[0]])[:5])   # should print ['about', 'allow', ...]
     existing, unreachable, reachable_content, unreachable_content = _build_contents(
         keys_file, entry_points, lib_dir
     )
@@ -422,6 +591,7 @@ def run(cfg: ProjectConfig, argv: list[str]) -> int:
     total += _run_key_checks(dart_keys, translations, reachable_content, unreachable_content)
     total += _run_quality_checks(dart_keys, translations)
     total += _check_unreachable_dart(existing, unreachable, lib_dir, root)
+    total += _run_structure_checks(translations, problems)
 
     header("SUMMARY")
     if total == 0:

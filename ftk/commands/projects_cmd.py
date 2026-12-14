@@ -93,10 +93,6 @@ def _create_windows_task(entry) -> bool:
         ["schtasks", "/Create", "/TN", task, "/XML", xml_path, "/F"],
         capture_output=True,
     )
-    try:
-        os.remove(xml_path)
-    except OSError:
-        pass
 
     if r.returncode != 0:
         # Likely needs admin - try to elevate via PowerShell
@@ -121,6 +117,10 @@ def _create_windows_task(entry) -> bool:
             err("Could not create scheduled task even with elevation.")
             info("Run install.bat as Administrator from your project directory.")
             return False
+    try:
+        os.remove(xml_path)
+    except OSError:
+        pass
 
     subprocess.run(["schtasks", "/Run", "/TN", task], capture_output=True)
     return True
@@ -131,6 +131,17 @@ def _warn_service_not_installed(script_name: str) -> None:
     warn("Service not installed yet.")
     info(f"Run {script_name} from your project directory to install the service.")
 
+def _wait_task_ready(task: str, timeout: float = 10.0) -> None:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             f"(Get-ScheduledTask -TaskName '{task}').State"],
+            capture_output=True, text=True,
+        )
+        if r.stdout.strip() != "Running":
+            return
+        time.sleep(0.5)
 
 def _restart_win_service(entry) -> None:
     """Handles the restart of the Windows Scheduled Task or its installation."""
@@ -141,7 +152,7 @@ def _restart_win_service(entry) -> None:
     )
     if r.returncode == 0:
         subprocess.run(["schtasks", "/End", "/TN", task_name], capture_output=True)
-        time.sleep(1)
+        _wait_task_ready(task_name)
         subprocess.run(["schtasks", "/Run", "/TN", task_name], capture_output=True)
         info("Service restarted with new project. - 1")
         return
@@ -292,7 +303,7 @@ def cmd_projects(argv=None) -> int:
     parser.print_help()
     return 1
 
-def run(cfg, argv: list[str] | None = None) -> int:
+def run(_cfg, argv: list[str] | None = None) -> int:
     """Entry point expected by ftk.cli.
 
     The project registry doesn't operate on a specific project's

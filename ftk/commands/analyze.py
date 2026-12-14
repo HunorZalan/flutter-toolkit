@@ -2,23 +2,16 @@
 from __future__ import annotations
 import argparse
 import os
-import sys
+import re
 from pathlib import Path
 
 from ftk.common import (
     C, find_flutter, header, ok, warn, err, info,
-    run_cmd, run_capture, clear_flutter_lock,
+    run_cmd, run_capture, clear_flutter_lock, dart_cmd,
 )
 from ftk.config import ProjectConfig
 
-
-def _dart_cmd(flutter_exe: str, *args: str) -> list[str]:
-    sdk = Path(flutter_exe).resolve().parent.parent
-    dart = sdk / "bin" / "cache" / "dart-sdk" / "bin" / ("dart.exe" if sys.platform == "win32" else "dart")
-    if dart.is_file():
-        return [str(dart), *args]
-    warn("Bundled Dart SDK not found, falling back to 'flutter dart'")
-    return [flutter_exe, "dart", *args]
+_CODE_RE = re.compile(r"--code=([a-z0-9_]+)")
 
 
 def _count_metrics(lib_path: Path) -> bool:
@@ -32,7 +25,7 @@ def _count_metrics(lib_path: Path) -> bool:
                 s = line.strip()
                 if not s:
                     total_blank += 1
-                elif s.startswith("//") or s.startswith("/*") or s.startswith("*"):
+                elif s.startswith(("//", "/*", "*")):
                     total_comments += 1
                 else:
                     total_code += 1
@@ -59,7 +52,7 @@ def _run_analyze(flutter_exe, args, run_fn, results):
 
 
 def _run_format(flutter_exe, args, lib_dir, run_fn, results):
-    cmd = list(_dart_cmd(flutter_exe, "format"))
+    cmd = dart_cmd(flutter_exe, "format")
     if args.line_length:
         cmd.extend(["--line-length", str(args.line_length)])
     cmd.append(lib_dir)
@@ -68,7 +61,7 @@ def _run_format(flutter_exe, args, lib_dir, run_fn, results):
 
 
 def _run_format_check(flutter_exe, args, lib_dir, run_fn, results):
-    cmd = list(_dart_cmd(flutter_exe, "format"))
+    cmd = dart_cmd(flutter_exe, "format")
     if args.line_length:
         cmd.extend(["--line-length", str(args.line_length)])
     cmd.extend(["--set-exit-if-changed", lib_dir])
@@ -85,12 +78,15 @@ def _validate_project(project_root):
     if not flutter_exe:
         err("Flutter not found.")
         return None
-    if run_capture([flutter_exe, "--version"], cwd=project_root) is None:
+    # run_capture never returns None: failures come back as "[... not found]" / "[error: ...]"
+    version = run_capture([flutter_exe, "--version"], cwd=project_root)
+    if not version or version.startswith("["):
         err("Flutter found but failed to execute.")
         return None
     ok(f"Flutter found: {flutter_exe}")
     clear_flutter_lock(flutter_exe)
     return flutter_exe
+
 
 def _run_metrics(project_root: str, lib_dir: str, results: list[bool]) -> None:
     """Collect and display code metrics, appending success/failure to results."""
@@ -102,22 +98,47 @@ def _run_metrics(project_root: str, lib_dir: str, results: list[bool]) -> None:
     else:
         results.append(_count_metrics(lib_path))
 
-def _run_fix_steps(flutter_exe, args, run_fn, results: list[bool]) -> None:
+
+def _fix_each(flutter_exe, project_root, mode, run_fn, results) -> None:
+    """Apply `dart fix` one diagnostic at a time (safer after a big SDK upgrade)."""
+    header("dart fix - one diagnostic at a time")
+    out = run_capture([*dart_cmd(flutter_exe, "fix"), "--dry-run"], cwd=project_root)
+    codes = list(dict.fromkeys(_CODE_RE.findall(out)))
+    if not codes:
+        ok("Nothing to fix (no `--code=` hints in the dry-run output).")
+        return
+    info(f"{len(codes)} fixable diagnostic(s): {', '.join(codes)}")
+    for code in codes:
+        results.append(run_fn([*dart_cmd(flutter_exe, "fix"), mode, f"--code={code}"],
+                              label=f"dart fix {mode} --code={code}"))
+
+
+def _run_fix_steps(flutter_exe, args, project_root, run_fn, results: list[bool]) -> None:
+    mode = "--dry-run" if args.fix_preview else "--apply"
+    if args.fix_each:
+        _fix_each(flutter_exe, project_root, mode, run_fn, results)
+    for code in args.fix_code or []:
+        header(f"dart fix {mode} --code={code}")
+        results.append(run_fn([*dart_cmd(flutter_exe, "fix"), mode, f"--code={code}"],
+                              label=f"dart fix {mode} --code={code}"))
+    if args.fix_code or args.fix_each:
+        return
     if args.fix_preview:
         header("dart fix --dry-run")
-        results.append(run_fn([*_dart_cmd(flutter_exe, "fix"), "--dry-run"], label="dart fix --dry-run"))
+        results.append(run_fn([*dart_cmd(flutter_exe, "fix"), "--dry-run"], label="dart fix --dry-run"))
     if args.fix:
         header("dart fix --apply")
-        results.append(run_fn([*_dart_cmd(flutter_exe, "fix"), "--apply"], label="dart fix --apply"))
+        results.append(run_fn([*dart_cmd(flutter_exe, "fix"), "--apply"], label="dart fix --apply"))
 
 
 def _dispatch_checks(flutter_exe, args, project_root: str, lib_dir: str, run_fn) -> list[bool]:
-    run_all = not any([args.analyze, args.fix, args.fix_preview, args.format, args.format_check, args.metrics])
+    run_all = not any([args.analyze, args.fix, args.fix_preview, args.fix_code, args.fix_each,
+                       args.format, args.format_check, args.metrics])
     results: list[bool] = []
 
     if run_all or args.analyze:
         _run_analyze(flutter_exe, args, run_fn, results)
-    _run_fix_steps(flutter_exe, args, run_fn, results)
+    _run_fix_steps(flutter_exe, args, project_root, run_fn, results)
     if run_all or args.format:
         _run_format(flutter_exe, args, lib_dir, run_fn, results)
     if args.format_check:
@@ -145,6 +166,9 @@ def run(cfg: ProjectConfig, argv: list[str]) -> int:
     parser.add_argument("--fatal-infos", action="store_true")
     parser.add_argument("--no-fatal-warnings", action="store_true")
     parser.add_argument("--fix", action="store_true")
+    parser.add_argument("--fix-code", nargs="+", metavar="CODE")   # the UI sends `--fix-code a b c`
+    parser.add_argument("--fix-each", action="store_true",
+                        help="apply dart fix one diagnostic at a time")
     parser.add_argument("--fix-preview", action="store_true")
     parser.add_argument("--format", "-f", action="store_true")
     parser.add_argument("--format-check", action="store_true")
@@ -163,7 +187,7 @@ def run(cfg: ProjectConfig, argv: list[str]) -> int:
         return 1
 
     def _run(cmd, label=None):
-        return run_cmd(cmd, cwd=cfg.root, label=label, dry_run=args.dry_run)
+        return run_cmd(cmd, cwd=cfg.root, label=label, dry_run=args.dry_run, no_stdin=True)
 
     results = _dispatch_checks(flutter_exe, args, cfg.root, cfg.paths.lib_dir, _run)
     return _print_summary(results)

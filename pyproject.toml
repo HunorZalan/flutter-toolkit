@@ -70,5 +70,9 @@ ftk = [
     "server/ui/*.ico",
     "server/ui/*.png",
     "server/ui/*.svg",
+    "server/ui/*.json",
+    "server/ui/icons/*.png",
+    "server/ui/features/*.js",
+    "server/ui/features/*.css",
     "ftk.default.yaml",
 ]

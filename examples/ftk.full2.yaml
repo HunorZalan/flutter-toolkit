@@ -1,0 +1,161 @@
+# =========================================================================
+#  flutter-toolkit - full reference ftk.yaml.
+#  Every section is optional. The minimum working file is just `project.id`.
+#  Drop this next to your Flutter project's pubspec.yaml as `ftk.yaml`.
+#
+#  SECRETS: never commit real passwords. Use the *_env keys and define the
+#  variables in your OS. On macOS the server is started by launchd and does
+#  NOT see variables exported in ~/.zshrc (see INSTALL.md, "Secrets").
+# =========================================================================
+
+# ---- Identity -----------------------------------------------------------
+project:
+  id: my-flutter-app        # short id shown in the multi-project registry
+  name: My Flutter App      # human-readable title shown in the UI header
+
+# Locales the app supports. Used by `ftk translations`.
+# Keep in sync with assets/translations/<lang>.json.
+languages: [en, hu, ro]
+
+# ---- Paths --------------------------------------------------------------
+paths:
+  lib_dir: lib
+  translation_dir: assets/translations
+  keys_file: lib/helpers/constants/translation_keys.dart
+  entry_points: [lib/main.dart]
+  # Files copied from tool/web_<flavor>/ into the web build output.
+  web_post_build_files:
+    - favicon.ico
+    - favicon.png
+    - firebase-messaging-sw.js
+    - index.html
+    - manifest.json
+
+# ---- Build defaults -----------------------------------------------------
+build:
+  default_mode: release                # release | debug
+  no_obfuscate: false                  # true = skip --obfuscate (readable traces, nothing to upload)
+  desktop_targets: [windows, macos, linux]
+
+# ---- Command toggles ----------------------------------------------------
+# false hides a command in the UI + CLI. A command is also disabled if its
+# `integrations.<name>` section is missing (deploy, sonar, backup).
+commands:
+  clean: true
+  build: true
+  info: true
+  analyze: true
+  codegen: true          # shown only if pigeon inputs or build_runner exist
+  test: true
+  unused: true
+  translations: true
+  icons: true            # NOTE: overwrites existing launcher icons - disable if you generate them elsewhere
+  deploy: true
+  backup: true
+  sonar: true
+  run: true
+  notes: true
+  help: true
+  queue: true
+
+# ---- Target platforms the project ships ------------------------------------
+# Options for other platforms are greyed out in the UI (never hidden).
+platforms:
+  web: true
+  android: true
+  ios: true
+  windows: false
+  macos: false
+  linux: false
+
+# ---- Flavors ------------------------------------------------------------
+# Delete this whole section for a single-flavor app; every flavor picker
+# disappears from the UI and CLI.
+#
+# Per-flavor sources the toolkit expects:
+#   tool/icons/<display_name>.png          - master icon
+#   assets/img/<display_name>/splash.png   - splash source
+#   tool/web_<name>/                       - web post-build files
+#   ios/config/<ios_config_dir>/           - per-flavor iOS configs (GoogleService-Info.plist is optional)
+flavors:
+  - name: flavor_a                    # lowercase id - matches android/app/src/<name>
+    display_name: FlavorA             # matches tool/icons/<display_name>.png
+    ios_info_plist: Info-FlavorA.plist
+    ios_config_dir: flavorA
+    web_new_prefix: true              # base-href /newflavor_a/ ; false = /flavor_a/
+    adaptive_bg: "#FFFFFF"
+    notification_color: "#1B5E20"
+  - name: flavor_b
+    display_name: FlavorB
+    ios_info_plist: Info-FlavorB.plist
+    ios_config_dir: flavorB
+    web_new_prefix: true
+    adaptive_bg: "#FFFFFF"
+    notification_color: "#0D47A1"
+
+default_flavor: flavor_a
+
+# ---- Code generation ----------------------------------------------------
+# build_runner needs no config: it appears automatically when pubspec.yaml has it.
+codegen:
+  pigeon: [pigeons/api.dart]      # inputs / globs; empty = auto-detect pigeons/*.dart
+  auto_before_build: false        # true = regenerate stale pigeon output before every build
+
+# ---- Analyze ------------------------------------------------------------
+analyze:
+  # Shortcuts for `dart fix --apply --code=<code>` in the Analyze tab.
+  # When set, this list REPLACES the built-in defaults.
+  fix_codes: [directives_ordering, unused_import, unnecessary_import,
+              use_super_parameters, prefer_const_constructors, deprecated_member_use]
+
+# ---- Integrations -------------------------------------------------------
+integrations:
+
+  # FastAPI + WebSocket web UI.
+  server:
+    host: 127.0.0.1
+    port: 8742
+    log_dir: log                      # relative to project root
+    notes_file: log/note.txt          # where the "Notes" tab stores text
+    auto_reload: false                # dev-only
+
+  # `ftk sonar`. Omit to hide the Sonar tab. A *.cmd/*.bat scanner is Windows-only.
+  sonar:
+    scanner_name: sonar-scanner
+    extra_args: []
+
+  # `ftk backup`. Omit to hide the Backup tab.
+  backup:
+    default_format: 7z                # zip | zip-aes | 7z | tar.gz | tar.bz2 | tar.xz | tar.zst | tar
+    password_env: BACKUP_PASSWORD     # env var with the password (wins over `password`)
+    password: ""                      # encrypts 7z headers / zip-aes; zip-aes needs one
+    output_dir: ""                    # default: "<project>_backups" next to the project
+
+  # `ftk deploy` - one entry per flavor. Omit to hide Deploy.
+  deploy:
+    - flavor: flavor_a
+      host: example.com
+      user: deploy
+      password_env: DEPLOY_A_PW       # read from env; falls back to `password` if empty
+      password: ""
+      remote_path: /var/www/flavora/
+      dev_remote_path: ""             # optional: enables the "Environment: dev" choice
+      protocol: ftps                  # ftp | ftps | sftp
+      port: 21
+      backup_dir: ""                  # optional: local folder for the remote-backup zip
+      passive: true
+      skip_patterns: []
+    - flavor: flavor_b
+      host: example.com
+      user: deploy
+      password_env: DEPLOY_B_PW
+      remote_path: /var/www/flavorb/
+      protocol: sftp
+      port: 22
+
+  # Optional: upload Dart symbols after an obfuscated release build (`--upload-symbols`).
+  # EXPERIMENTAL: needs the Firebase CLI; check `firebase crashlytics:symbols:upload --help`.
+  crashlytics:
+    apps:
+      flavor_a: {android: "1:1234567890:android:abcdef", ios: "1:1234567890:ios:abcdef"}
+      default:  {android: "1:1234567890:android:abcdef"}

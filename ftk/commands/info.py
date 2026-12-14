@@ -15,7 +15,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-
+from ftk.native import gradle
 from ftk.common import (
     C, find_flutter, header, ok, warn, err, info,
     fmt_size, dir_size, run_cmd, run_capture, clear_flutter_lock,
@@ -750,6 +750,51 @@ def _run_basic_sections(run_all, args, flutter_exe, project_root, enabled):
     if run_all or args.firebase:
         _show_firebase_info(project_root)
 
+def _major(version: str) -> int:
+    try:
+        return int(version.split(".")[0])
+    except ValueError:
+        return -1
+
+
+def _pkg_version(pkg: dict, key: str) -> str | None:
+    return (pkg.get(key) or {}).get("version")
+
+
+def _print_group(title: str, items: list[str], log_fn) -> None:
+    if items:
+        print(f"\n  {C.BOLD}{title} ({len(items)}){C.RESET}")
+        for item in items:
+            log_fn(item)
+
+
+def _show_deps_health(flutter_exe, project_root) -> None:
+    header("Dependency health")
+    if not flutter_exe:
+        warn("Flutter not found.")
+        return
+    raw = run_capture([flutter_exe, "pub", "outdated", "--json"], cwd=project_root)
+    try:
+        packages = json.loads(raw[raw.index("{"):])["packages"]
+    except (ValueError, KeyError):
+        warn("Could not parse `flutter pub outdated --json` output.")
+        return
+    major, minor, discontinued = [], [], []
+    for p in packages:
+        if p.get("kind") == "transitive":
+            continue
+        name = p.get("package", "?")
+        if p.get("isDiscontinued"):
+            discontinued.append(name)
+        cur, lat = _pkg_version(p, "current"), _pkg_version(p, "latest")
+        if cur and lat and cur != lat:
+            (major if _major(cur) != _major(lat) else minor).append(f"{name}  {cur} -> {lat}")
+    _print_group("Discontinued", discontinued, err)
+    _print_group("Major updates (may break)", major, warn)
+    _print_group("Minor/patch updates", minor, info)
+    if not (major or minor or discontinued):
+        ok("All direct dependencies are up to date.")
+
 
 def run(cfg: ProjectConfig, argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="ftk info", description="Project info & diagnostics")
@@ -766,12 +811,14 @@ def run(cfg: ProjectConfig, argv: list[str]) -> int:
     parser.add_argument("--firebase", action="store_true")
     parser.add_argument("--mac-setup", action="store_true",
                         help="Configure Flutter PATH, Xcode, Simulator, and open the Runner workspaces (macOS only)")
+    parser.add_argument("--gradle", action="store_true")
+    parser.add_argument("--deps-health", action="store_true")
     args = parser.parse_args(argv)
 
     project_root = cfg.root
     run_all = not any([args.env, args.sizes, args.doctor, args.devices, args.emulators,
                     args.deps is not None, args.outdated, args.disk, args.android_licenses,
-                    args.config, args.firebase, args.mac_setup])
+                    args.config, args.firebase, args.mac_setup, args.gradle, args.deps_health])
 
     print(f"\n{C.BOLD}{C.CYAN}{'=' * 60}{C.RESET}")
     print(f"{C.BOLD}{C.CYAN}  Flutter Info{C.RESET}")
@@ -792,6 +839,11 @@ def run(cfg: ProjectConfig, argv: list[str]) -> int:
 
     if args.mac_setup or (run_all and sys.platform == "darwin"):
         _run_mac_setup(flutter_exe, project_root, cfg)
+
+    if args.gradle or (run_all and cfg.platform_enabled("android")):
+        gradle.report(project_root)
+    if args.deps_health:
+        _show_deps_health(flutter_exe, project_root)
 
     print()
     return 0

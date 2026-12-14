@@ -24,15 +24,26 @@ except ImportError as exc:  # pragma: no cover
 from ftk.config import ProjectConfig, load_config, BackupConfig
 from ftk.projects import list_projects, find_project, set_last_project_id
 from ftk.server.commands_config import build as build_commands_config, COMMAND_ORDER
+from ftk.server.keepawake import KeepAwake
+from ftk.server.queue_args import prepare_queue_command, queue_timeout
 
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
+FEATURES_DIR = UI_DIR / "features"
+# Explicit MIME types: on Windows the registry can map .js to text/plain, which browsers refuse for ES modules.
+_FEATURE_MIME = {
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
+_FEATURE_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+_NO_CACHE = {"Cache-Control": "no-cache"}
 IS_WINDOWS = sys.platform == "win32"
 _PLATFORM_LABEL: dict[str, str] = {"win32": "Windows", "darwin": "macOS"}
 _PROMPT_TIMEOUT = 0.15
 _background_tasks: set[asyncio.Task] = set()
 MAX_RUNTIME = int(os.environ.get("FTK_TIMEOUT", os.environ.get("TOOLKIT_TIMEOUT", "3600")))
-
+_STARTED = time.monotonic()
 
 class _ProjectSelect(BaseModel):
     id: str
@@ -40,6 +51,11 @@ class _ProjectSelect(BaseModel):
 
 class _NoteBody(BaseModel):
     content: str
+
+
+class _KeepAwakeBody(BaseModel):
+    enabled: bool
+    auto_off: bool = False
 
 
 def _setup_logger(log_dir: Path) -> logging.Logger:
@@ -90,11 +106,27 @@ def _terminate_process_group(pgid: int) -> None:
     os.killpg(pgid, signal.SIGTERM)  # NOSONAR - pgid is verified != server PID by caller
 
 
+def _kill_tree_windows(proc) -> None:
+    """Kill *proc* and everything it started (Windows has no process groups to signal).
+
+    A queue runs `pipeline -> ftk <command> -> flutter ...`; killing only the first process
+    would leave the current step running.
+    """
+    try:
+        subprocess.Popen(
+            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError:
+        proc.kill()
+
+
 def _kill_proc(proc) -> None:
     """Kill a subprocess and its children."""
     try:
         if IS_WINDOWS:
-            proc.kill()
+            _kill_tree_windows(proc)
         else:
             pgid = os.getpgid(proc.pid)
             if pgid == os.getpid():
@@ -124,15 +156,14 @@ def _bounce_windows_supervisor(logger: logging.Logger) -> bool:
     if r.returncode != 0:
         return False
     cmd = (
-        f'timeout /t 1 /nobreak >nul & '
-        f'schtasks /End /TN "{_WIN_TASK_NAME}" >nul 2>&1 & '
-        f'timeout /t 1 /nobreak >nul & '
+        f'ping -n 3 127.0.0.1 >nul & '
         f'schtasks /Run /TN "{_WIN_TASK_NAME}" >nul 2>&1'
     )
     subprocess.Popen(
-        f'cmd /c "{cmd}"',
-        creationflags=(subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP),
-        close_fds=True, shell=True,
+        ["cmd", "/c", cmd],
+        creationflags=(subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        close_fds=True,
     )
     logger.info("Bouncing scheduled task %s for restart", _WIN_TASK_NAME)
     os._exit(0)
@@ -166,11 +197,25 @@ def _bounce_linux_supervisor(logger: logging.Logger) -> bool:
     os._exit(0)
 
 
+def _respawn_windows(logger: logging.Logger) -> None:
+    """Start a delayed copy of this server, then exit. Does not touch the scheduled task."""
+    py_cmd = subprocess.list2cmdline([sys.executable, "-m", "ftk", *sys.argv[1:]])
+    subprocess.Popen(
+        f"ping -n 3 127.0.0.1 >nul & {py_cmd}",
+        shell=True,
+        creationflags=(subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    logger.info("Respawning server: %s", py_cmd)
+    os._exit(0)
+
+
 def _try_bounce_supervisor(logger: logging.Logger) -> bool:
     """Attempt to bounce the OS-level supervisor. Returns True if bounced."""
     try:
         if IS_WINDOWS:
-            return _bounce_windows_supervisor(logger)
+            return False          # handled by _respawn_windows (the task job blocks /Run)
         if sys.platform == "darwin":
             return _bounce_macos_supervisor(logger)
         return _bounce_linux_supervisor(logger)
@@ -181,6 +226,9 @@ def _try_bounce_supervisor(logger: logging.Logger) -> bool:
 
 def _restart_server(logger: logging.Logger) -> None:
     """Restart the running server in place."""
+    if IS_WINDOWS:
+        _respawn_windows(logger)
+        return
     if not _try_bounce_supervisor(logger):
         new_args = [sys.executable, "-m", "ftk"] + sys.argv[1:]
         logger.info("Re-executing in place: %s", " ".join(new_args))
@@ -193,6 +241,7 @@ class _State:
         self.cfg = cfg
         self.active_client: int | None = None
         self.active_command: str | None = None
+        self.keep_awake = KeepAwake()
 
 
 def _build_allowlist(command_cfg: dict) -> set[str]:
@@ -208,7 +257,7 @@ def _build_allowlist(command_cfg: dict) -> set[str]:
     return allowed
 
 
-_BACKUP_FORMATS = {"zip", "7z", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tar"}
+_BACKUP_FORMATS = {"zip", "zip-aes", "7z", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tar"}
 _BACKUP_BOOL = {"--yes", "-y", "--dry-run", "--no-default-excludes"}
 
 
@@ -258,6 +307,8 @@ def _validate_backup_args(args: list[str]) -> bool:
 
 
 def _prepare_command(cfg: ProjectConfig, commands_config: dict, command: str, args: list[str]) -> tuple | None:
+    if command == "queue":
+        return prepare_queue_command(cfg, commands_config, args, _prepare_command)
     if command not in commands_config:
         return None
     block = commands_config[command]
@@ -324,16 +375,18 @@ async def _drain_output(proc, ws: WebSocket, skip_prompts: bool, prompt_queue: a
 
 
 async def _run_and_drain(proc, ws: WebSocket, command: str, merged: list, start: float, prompt_queue: asyncio.Queue) -> None:
-    skip_prompts = "--yes" in merged or "-y" in merged
+    limit = queue_timeout(command, merged, MAX_RUNTIME)  # a queue gets the limit once per step
+    # in a queue prompts must always reach the UI: --yes on one step says nothing about the others
+    skip_prompts = command != "queue" and ("--yes" in merged or "-y" in merged)
     try:
         await asyncio.wait_for(
             _drain_output(proc, ws, skip_prompts, prompt_queue),
-            timeout=MAX_RUNTIME,
+            timeout=limit,
         )
     except asyncio.TimeoutError:
         _kill_proc(proc)
-        await ws.send_json({"type": "error", "data": f"Timed out after {MAX_RUNTIME}s (set FTK_TIMEOUT to override)"})
-        await ws.send_json({"type": "exit", "code": -1, "duration": MAX_RUNTIME})
+        await ws.send_json({"type": "error", "data": f"Timed out after {limit}s (set FTK_TIMEOUT to override)"})
+        await ws.send_json({"type": "exit", "code": -1, "duration": limit})
         return
     code = await proc.wait()
     duration = round(time.monotonic() - start, 1)
@@ -349,7 +402,7 @@ def _serve_ui_file(name: str, mime: str) -> Response:
     path = UI_DIR / name
     if not path.exists():
         return Response(status_code=404)
-    return Response(content=path.read_bytes(), media_type=mime)
+    return Response(content=path.read_bytes(), media_type=mime, headers=_NO_CACHE)
 
 
 def _get_default_excludes(cfg: ProjectConfig) -> set[str]:
@@ -421,7 +474,7 @@ class _WebSocketSession:
 
     async def _execute(self, cmd: list, merged: list, command: str) -> None:
         start = time.monotonic()
-        display = " ".join(["ftk", command, *merged])
+        display = " ".join(["ftk", "pipeline" if command == "queue" else command, *merged])
         await self._ws.send_json({"type": "start", "data": f"$ {display}"})
         hb = asyncio.create_task(_heartbeat(self._ws))
         try:
@@ -434,6 +487,7 @@ class _WebSocketSession:
             self._proc_holder[0] = None
             self._state.active_client = None
             self._state.active_command = None
+            self._state.keep_awake.release_if_auto()
 
     async def _run_process(self, cmd: list, merged: list, command: str, start: float) -> None:
         proc = await asyncio.create_subprocess_exec(
@@ -472,7 +526,7 @@ class _AppHandlers:
             return HTMLResponse("<h1>ui.html missing</h1>", status_code=500)
 
         content = await asyncio.to_thread(p.read_text, encoding="utf-8")
-        return HTMLResponse(content)
+        return HTMLResponse(content, headers=_NO_CACHE)
 
     def css(self) -> Response:
         return _serve_ui_file("ui.css", "text/css; charset=utf-8")
@@ -510,7 +564,7 @@ class _AppHandlers:
     def api_health(self) -> dict:
         return {
             "status": "ok",
-            "uptime": time.monotonic(),
+            "uptime": time.monotonic() - _STARTED,
             "project": self._state.cfg.root,
         }
 
@@ -617,6 +671,27 @@ class _AppHandlers:
 
         return {"ok": True}
 
+    # -- Keep-awake and the UI's optional feature files ----------------------
+
+    def api_keepawake_get(self) -> dict:
+        return self._state.keep_awake.status()
+
+    def api_keepawake_set(self, body: Annotated[_KeepAwakeBody, Body(...)]) -> dict:
+        ka = self._state.keep_awake
+        if body.enabled:
+            ka.enable(auto_off=body.auto_off)
+        else:
+            ka.disable()
+        return ka.status()
+
+    def feature_file(self, name: str) -> Response:
+        mime = _FEATURE_MIME.get(Path(name).suffix.lower())
+        safe = bool(name) and not name.startswith(".") and set(name) <= _FEATURE_CHARS
+        path = FEATURES_DIR / name
+        if mime is None or not safe or not path.is_file():
+            return Response(status_code=404)
+        return Response(content=path.read_bytes(), media_type=mime, headers=_NO_CACHE)
+
     async def api_restart(self) -> dict:
         if self._state.active_client is not None:
             return {"ok": False, "reason": "A command is currently running."}
@@ -625,6 +700,7 @@ class _AppHandlers:
 
         async def _do() -> None:
             await asyncio.sleep(0.3)
+            self._state.keep_awake.disable()  # the helper is tied to this PID, which survives os.execv
             _restart_server(logger)
 
         task = asyncio.create_task(_do())
@@ -653,6 +729,9 @@ def _register_routes(app: FastAPI, h: _AppHandlers, state: _State) -> None:
     app.add_api_route("/api/notes", h.api_get_notes)
     app.add_api_route("/api/notes", h.api_save_notes, methods=["POST"])
     app.add_api_route("/api/restart", h.api_restart, methods=["POST"])
+    app.add_api_route("/api/keepawake", h.api_keepawake_get)
+    app.add_api_route("/api/keepawake", h.api_keepawake_set, methods=["POST"])
+    app.add_api_route("/features/{name}", h.feature_file)
 
     async def ws_endpoint(ws: WebSocket) -> None:
         await _WebSocketSession(ws, state).handle()

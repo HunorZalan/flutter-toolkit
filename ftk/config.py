@@ -12,7 +12,8 @@ import os
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any
-
+import re
+import shlex
 try:
     import yaml
 except ImportError as exc:  # pragma: no cover
@@ -90,15 +91,70 @@ class DeployTargetConfig:
 
 
 @dataclass
+class CrashlyticsConfig:
+    # {"<flavor or default>": {"android": "<firebase app id>", "ios": "<firebase app id>"}}
+    apps: dict[str, dict[str, str]] = field(default_factory=dict)
+    
+
+@dataclass
+class CodegenConfig:
+    pigeon: list[str] = field(default_factory=list)
+    auto_before_build: bool = False
+    custom: dict[str, list[str]] = field(default_factory=dict)   # name -> argv
+
+_CUSTOM_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _split_command(cmd: Any) -> list[str]:
+    if isinstance(cmd, list):
+        return [str(x) for x in cmd]
+    if isinstance(cmd, str):
+        try:
+            return shlex.split(cmd, posix=os.name != "nt")
+        except ValueError:          # unbalanced quotes
+            return []
+    return []
+
+
+def _coerce_custom(raw: Any) -> dict[str, list[str]]:
+    """codegen.custom: {name: "cmd args" | [cmd, args...]} -> {name: argv}; bad entries are dropped."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for name, cmd in raw.items():
+        argv = _split_command(cmd)
+        if argv and _CUSTOM_NAME.match(str(name)):
+            out[str(name)] = argv
+    return out
+
+
+@dataclass
+class AnalyzeConfig:
+    # dart fix --code=... shortcuts shown in the UI. Replaces the defaults when set.
+    fix_codes: list[str] = field(default_factory=lambda: [
+        "directives_ordering", "unused_import", "unnecessary_import",
+        "use_super_parameters", "prefer_const_constructors", "deprecated_member_use",
+    ])
+    
+
+@dataclass
 class BackupConfig:
-    default_format: str = "zip"            # zip / 7z / tar.* / tar
-    password: str = ""                     # used for encrypted zip/7z
+    default_format: str = "zip"            # zip / zip-aes / 7z / tar.* / tar
+    password: str = ""                     # required for zip-aes; encrypts 7z when set
+    password_env: str = ""                 # env var holding the password (wins over `password`)
     default_excludes: list[str] = field(default_factory=lambda: [
         "build", ".dart_tool", ".gradle", ".idea", ".vscode", "node_modules",
         "coverage", "Pods", ".symlinks", ".flutter-plugins",
         ".flutter-plugins-dependencies", ".git", ".scannerwork",
     ])
     output_dir: str = ""                   # optional default output directory
+
+    def resolved_password(self) -> str:
+        if self.password_env:
+            val = os.environ.get(self.password_env)
+            if val:
+                return val
+        return self.password
 
 
 @dataclass
@@ -122,6 +178,7 @@ class IntegrationsConfig:
     backup: BackupConfig | None = None
     deploy: list[DeployTargetConfig] = field(default_factory=list)
     server: ServerConfig = field(default_factory=ServerConfig)
+    crashlytics: CrashlyticsConfig = field(default_factory=CrashlyticsConfig)
 
 
 @dataclass
@@ -160,6 +217,8 @@ class CommandToggles:
     sonar: bool = True
     notes: bool = True
     help: bool = True
+    queue: bool = True
+    codegen: bool = True
 
 
 @dataclass
@@ -196,6 +255,8 @@ class ProjectConfig:
     platforms: PlatformToggles = field(default_factory=PlatformToggles)
     env_checks: list[str] = field(default_factory=list)
     integrations: IntegrationsConfig = field(default_factory=IntegrationsConfig)
+    codegen: CodegenConfig = field(default_factory=CodegenConfig)
+    analyze: AnalyzeConfig = field(default_factory=AnalyzeConfig)
 
     # Diagnostics
     warnings: list[str] = field(default_factory=list)
@@ -304,9 +365,11 @@ def _coerce_integrations(data: dict[str, Any]) -> IntegrationsConfig:
         )
     if "backup" in data and data["backup"] is not None:
         b = data["backup"]
+        password_env   = str(b.get("password_env", ""))
         ig.backup = BackupConfig(
             default_format = str(b.get("default_format", "zip")),
             password       = str(b.get("password", "")),
+            password_env   = password_env,
             default_excludes = list(b.get("default_excludes", []) or []) or BackupConfig().default_excludes,
             output_dir     = str(b.get("output_dir", "")),
         )
@@ -321,6 +384,10 @@ def _coerce_integrations(data: dict[str, Any]) -> IntegrationsConfig:
             notes_file  = str(s.get("notes_file", "tool/python/notes.txt")),
             auto_reload = bool(s.get("auto_reload", False)),
         )
+    if isinstance(data.get("crashlytics"), dict):
+        raw = data["crashlytics"].get("apps") or {}
+        ig.crashlytics = CrashlyticsConfig(apps={
+            str(k): {str(p): str(i) for p, i in (v or {}).items()} for k, v in raw.items()})
     return ig
 
 
@@ -389,6 +456,12 @@ def _apply_nested_sections(cfg: ProjectConfig, raw: dict) -> None:
         ("platforms",    dict, lambda d: _coerce_platforms(d)),
         ("env_checks",   list, lambda d: [str(x) for x in d]),
         ("integrations", dict, lambda d: _coerce_integrations(d)),
+        ("codegen", dict, lambda d: CodegenConfig(
+            pigeon=[str(x) for x in (d.get("pigeon") or [])],
+            auto_before_build=bool(d.get("auto_before_build", False)),
+            custom=_coerce_custom(d.get("custom")))),
+        ("analyze", dict, lambda d: AnalyzeConfig(
+            fix_codes=[str(x) for x in (d.get("fix_codes") or AnalyzeConfig().fix_codes)])),
     ]
     for key, expected_type, coercer in _section_map:
         value = raw.get(key)
@@ -484,6 +557,7 @@ commands:
   run: true
   notes: true
   help: true
+  queue: true
 
 integrations:
   server:

@@ -1,28 +1,26 @@
 @echo off
 rem flutter-toolkit - reset/restart the running server.
-rem Works whether ftk is running as a scheduled task, or started manually.
-rem Window stays open at the end so you can see what happened.
 setlocal
-
 set "TASK=FlutterToolkitServer"
+set "PORT=8742"
 
-rem Try the scheduled task first (clean reset)
+echo Stopping task %TASK% (kills the whole process tree)...
+schtasks /End /TN "%TASK%" >nul 2>&1
+
+echo Freeing port %PORT%...
+for /f "tokens=5" %%P in ('netstat -ano ^| findstr /R /C:":%PORT% .*LISTENING"') do (
+    taskkill /PID %%P /T /F >nul 2>&1
+)
+timeout /t 3 /nobreak >nul
+
 schtasks /Query /TN "%TASK%" >nul 2>&1
 if %ERRORLEVEL% equ 0 (
-    echo Restarting scheduled task %TASK%...
-    schtasks /End /TN "%TASK%" >nul 2>&1
-    timeout /t 1 /nobreak >nul
+    echo Starting scheduled task %TASK%...
     schtasks /Run /TN "%TASK%"
-    echo Done.
-    goto :end
+) else (
+    echo Scheduled task not found - start manually: ftk server
 )
 
-rem Fallback: hit the HTTP restart endpoint
-echo No scheduled task found. Calling /api/restart...
-powershell -NoProfile -Command ^
-    "try { $r=(Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8742/api/restart'); if($r.ok){Write-Host 'Server restarted.'}else{Write-Host 'Restart failed.'} } catch { Write-Host 'Server not reachable at 127.0.0.1:8742' }"
-
-:end
 echo.
 echo Press any key to close this window...
 pause >nul

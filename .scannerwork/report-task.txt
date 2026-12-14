@@ -1,0 +1,6 @@
+projectKey=eu.mydroot.www:ftk
+serverUrl=http://127.0.0.1:9009
+serverVersion=26.3.0.120487
+dashboardUrl=http://127.0.0.1:9009/dashboard?id=eu.mydroot.www%3Aftk
+ceTaskId=a3f3e67b-910f-4f9d-b29e-28cbb30e2227
+ceTaskUrl=http://127.0.0.1:9009/api/ce/task?id=a3f3e67b-910f-4f9d-b29e-28cbb30e2227
