@@ -398,6 +398,8 @@ def _icons(cfg: ProjectConfig) -> dict:
         ]},
         {"label": "Options", "type": "checkboxes", "options": [
             {"flag": "-n", "label": "Only generate missing files"},
+            {"flag": "--variant holiday",
+             "label": "Holiday icons (tool/icons/<flavor>_holiday.png; run again without it to go back)"},
         ]},
     ])
     mobile_flags  = [f for f in ("-p ios", "-p android") if cfg.platform_enabled(f.split()[-1])]
